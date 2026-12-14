@@ -143,13 +143,20 @@ pipeline inside the build), starts Neo4j, loads the identity graph into it and s
 http://localhost:8000. CI builds and smoke-tests exactly this on x86_64 Linux. The image is x86_64-only because
 PyFlink publishes no Linux arm64 wheel, so on Apple Silicon Docker runs it under emulation (not tested).
 
+**Hosted demo (Render free plan).** [`render.yaml`](render.yaml) is a Render Blueprint for a free web service built
+from the same Dockerfile: in the Render dashboard, choose New → Blueprint, connect this repository and deploy. The free
+plan has 512 MB of RAM and 0.1 CPU. The API fits, but GNNExplainer loads PyTorch, which does not, so the Blueprint sets
+`NEXUS_EXPLAINER=off` and the dashboard shows a note in its place; everything else works. CI runs the image the same
+way on every push (512 MB, 0.1 CPU, no Neo4j) and fails if peak memory reaches 450 MB. Free services sleep after
+15 idle minutes and take about a minute to wake.
+
 ## API
 
 | Endpoint | Returns |
 |---|---|
 | `GET /api/customers?q=&risk=&tier=&sort=` | Server-side customer search (ClickHouse) |
 | `GET /api/customer/{id}` | Profile, churn risk with SHAP risk points, timeline grouped by stitched session, Flink incidents, identity subgraph |
-| `GET /api/identity/explain?node_a=&node_b=` | GNNExplainer run for an identifier pair: probability, feature attributions, influential edges |
+| `GET /api/identity/explain?node_a=&node_b=` | GNNExplainer run for an identifier pair: probability, feature attributions, influential edges (503 when `NEXUS_EXPLAINER=off`) |
 | `GET /api/analytics/summary` | ClickHouse aggregates: friction by channel, issues, hotspots, transitions, risk mix |
 | `GET /api/benchmark` | Everything in `artifacts/metrics.json` |
 | `POST /api/events` | Online ingest: resolve identifiers → person, apply the 30-min session rule, write to ClickHouse |
@@ -181,7 +188,8 @@ backend/
   pipeline.py                runs every step, writes artifacts/metrics.json
 frontend/                    React dashboard
 tests/                       unit + end-to-end tests
-.github/workflows/ci.yml     tests, dashboard build, Docker compose smoke test
+.github/workflows/ci.yml     tests, dashboard build, Docker smoke test, Render free-plan check
+render.yaml                  Render Blueprint for the free hosted demo
 docs/architecture.md         design notes and limitations
 ```
 
@@ -190,3 +198,4 @@ docs/architecture.md         design notes and limitations
 - Synthetic data: the results show the approach on realistic noise, not on a real institution's data.
 - Flink runs as a bounded replay on a local MiniCluster rather than a long-running cluster reading Kafka.
 - Live-ingested identifiers the GNN has never seen stay unresolved until the next batch run.
+- The free hosted demo runs without GNNExplainer (PyTorch does not fit in 512 MB) and sleeps when idle.

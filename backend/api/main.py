@@ -104,6 +104,7 @@ def health():
             "olap_store": "ClickHouse (chDB embedded)",
             "graph_store": "Neo4j" if s.graph.kind == "neo4j" else "local parquet (Neo4j not reachable)",
             "identity_model": "PyTorch Geometric GraphSAGE link predictor + GNNExplainer",
+            "gnn_explainer": "on" if config.EXPLAINER_ENABLED else "off",
             "churn_model": "LightGBM + SHAP",
             "stream_processor": "Apache Flink (batch replay of the event stream in the pipeline)",
         },
@@ -166,6 +167,9 @@ def customer_detail(cust_id: str):
 
 @app.get("/api/identity/explain")
 def explain_link(node_a: str = Query(...), node_b: str = Query(...)):
+    if not config.EXPLAINER_ENABLED:  # checked before the import below, which loads PyTorch
+        raise HTTPException(503, "GNNExplainer is turned off on this server (NEXUS_EXPLAINER=off) because PyTorch "
+                                 "needs more memory than the host has. Run the project locally to use it.")
     from backend.identity.gnn import explain_pair
 
     s = state()

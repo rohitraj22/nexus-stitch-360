@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Waypoints, Microscope, Unlink, CircleCheck, CircleX, ListTree, MousePointerClick } from 'lucide-react';
+import { Waypoints, Microscope, Unlink, CircleCheck, CircleX, ListTree, MousePointerClick, Info } from 'lucide-react';
 import { getCached, getJSON } from '../utils/api';
 import { ID_TYPES, idTypeMeta, RAISES, INK } from '../utils/constants';
 import { fmtInt, fmtNum, fmtPct, fmtMs, fmtSec, humanize, prettyIdentifier, splitKey, isNum, DASH } from '../utils/format';
@@ -232,7 +232,18 @@ function Legend({ types, threshold }) {
   );
 }
 
-function ExplainPanel({ pair, state }) {
+function ExplainPanel({ pair, state, off }) {
+  if (off) {
+    return (
+      <Card title="GNNExplainer" icon={Microscope}>
+        <div className="state-box">
+          <Info size={20} aria-hidden="true" />
+          <div>GNNExplainer is turned off on this hosted demo: it loads PyTorch, which needs more memory than the
+            free server has. Run the project locally to try it.</div>
+        </div>
+      </Card>
+    );
+  }
   if (!pair) {
     return (
       <Card title="GNNExplainer" icon={Microscope}>
@@ -386,7 +397,7 @@ function LinkTable({ edges, threshold }) {
   );
 }
 
-export default function IdentityGraphTab({ detail }) {
+export default function IdentityGraphTab({ detail, explainerOff = false }) {
   const graph = detail.identity_graph || { nodes: [], edges: [], rejected_links: [] };
   const centerId = `cust:${detail.cust_id}`;
   const [threshold, setThreshold] = useState(null);
@@ -412,6 +423,7 @@ export default function IdentityGraphTab({ detail }) {
 
   const panelRef = useRef(null);
   const explain = async (a, b, { scroll = false } = {}) => {
+    if (explainerOff) return;
     const id = ++reqId.current;
     if (scroll) panelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     setPair({ a, b });
@@ -461,7 +473,7 @@ export default function IdentityGraphTab({ detail }) {
           )}
           <Legend types={types} threshold={threshold} />
         </Card>
-        <div ref={panelRef} className="scroll-target"><ExplainPanel pair={pair} state={state} /></div>
+        <div ref={panelRef} className="scroll-target"><ExplainPanel pair={pair} state={state} off={explainerOff} /></div>
       </div>
 
       <RejectedLinks rejected={rejected} onExplain={(a, b) => explain(a, b, { scroll: true })} />

@@ -27,6 +27,10 @@ NEO4J_URI = os.environ.get("NEO4J_URI", "bolt://localhost:7687")
 NEO4J_USER = os.environ.get("NEO4J_USER", "neo4j")
 NEO4J_PASSWORD = os.environ.get("NEO4J_PASSWORD", "")
 
+# GNNExplainer loads PyTorch, which roughly doubles the API's memory. A host with 512 MB (Render's free plan,
+# see render.yaml) sets NEXUS_EXPLAINER=off: the endpoint then answers 503 and the dashboard says why.
+EXPLAINER_ENABLED = os.environ.get("NEXUS_EXPLAINER", "on").strip().lower() not in {"off", "0", "false", "no"}
+
 # Stitching windows (shared by the Flink job and the online ingest path)
 SESSION_GAP_MINUTES = 30
 SLIDE_SIZE_MINUTES = 30

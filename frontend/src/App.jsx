@@ -133,7 +133,9 @@ export default function App() {
 
         <div className="fade-up" key={tab}>
           {tab === 'journey' && currentDetail && <JourneyTab detail={currentDetail} />}
-          {tab === 'graph' && currentDetail && <IdentityGraphTab detail={currentDetail} />}
+          {tab === 'graph' && currentDetail && (
+            <IdentityGraphTab detail={currentDetail} explainerOff={health?.components?.gnn_explainer === 'off'} />
+          )}
           {tab === 'insights' && <Suspense fallback={<Loading label="Loading charts…" />}><InsightsTab /></Suspense>}
           {tab === 'benchmarks' && <BenchmarksTab />}
           {tab === 'live' && (

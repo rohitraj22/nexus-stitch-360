@@ -1,0 +1,18 @@
+# Render Blueprint for a free hosted demo of the dashboard.
+# Render dashboard: New > Blueprint > connect this repo > Deploy Blueprint.
+#
+# Render's free plan gives a web service 512 MB of RAM and 0.1 CPU. The API fits in that, but GNNExplainer
+# loads PyTorch, which does not, so it is switched off here; the rest of the dashboard works. Free services
+# sleep after 15 idle minutes and take about a minute to wake. CI runs the image this way on every push
+# (512 MB, 0.1 CPU, no Neo4j, GNNExplainer off).
+services:
+  - type: web
+    name: nexus-stitch-360
+    runtime: docker
+    plan: free
+    region: oregon                  # fixed once the service exists
+    healthCheckPath: /api/health
+    autoDeployTrigger: checksPass   # redeploy only after CI passes
+    envVars:
+      - key: NEXUS_EXPLAINER
+        value: "off"

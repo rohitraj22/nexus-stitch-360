@@ -69,6 +69,15 @@ def test_explain_endpoint_runs_gnnexplainer(client):
     assert e["influential_edges"]
 
 
+def test_explainer_can_be_switched_off(client, monkeypatch):
+    from backend import config
+
+    monkeypatch.setattr(config, "EXPLAINER_ENABLED", False)  # what NEXUS_EXPLAINER=off sets
+    assert client.get("/api/health").json()["components"]["gnn_explainer"] == "off"
+    r = client.get("/api/identity/explain", params={"node_a": "cust:x", "node_b": "email:y"})
+    assert r.status_code == 503 and "NEXUS_EXPLAINER" in r.json()["detail"]
+
+
 def test_live_events_stitch_across_identifiers(client):
     cid = client.get("/api/customers", params={"limit": 1}).json()["customers"][0]["cust_id"]
     profile = client.get(f"/api/customer/{cid}").json()["profile"]
