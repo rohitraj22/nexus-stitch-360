@@ -2,6 +2,8 @@
 
 [![CI](https://github.com/rohitraj22/nexus-stitch-360/actions/workflows/ci.yml/badge.svg)](https://github.com/rohitraj22/nexus-stitch-360/actions/workflows/ci.yml)
 
+**Live demo:** <https://nexus-stitch-360.onrender.com> (free hosting: it can take about a minute to wake up; details under [Quick start](#quick-start))
+
 Customer interactions are scattered across a mobile app, a website, a call center and in-person
 service desks. Each channel sees different identifiers: a cookie, a device, a caller's phone number,
 a card's last four digits and a spoken name. NexusStitch 360 figures out which of those identifiers
@@ -143,12 +145,14 @@ pipeline inside the build), starts Neo4j, loads the identity graph into it and s
 http://localhost:8000. CI builds and smoke-tests exactly this on x86_64 Linux. The image is x86_64-only because
 PyFlink publishes no Linux arm64 wheel, so on Apple Silicon Docker runs it under emulation (not tested).
 
-**Hosted demo (Render free plan).** [`render.yaml`](render.yaml) is a Render Blueprint for a free web service built
-from the same Dockerfile: in the Render dashboard, choose New → Blueprint, connect this repository and deploy. The free
-plan has 512 MB of RAM and 0.1 CPU. The API fits, but GNNExplainer loads PyTorch, which does not, so the Blueprint sets
-`NEXUS_EXPLAINER=off` and the dashboard shows a note in its place; everything else works. CI runs the image the same
-way on every push (512 MB, 0.1 CPU, no Neo4j) and fails if peak memory reaches 450 MB. Free services sleep after
-15 idle minutes and take about a minute to wake.
+**Hosted demo (Render free plan).** <https://nexus-stitch-360.onrender.com> runs from [`render.yaml`](render.yaml), a
+Render Blueprint for a free web service built from the same Dockerfile (in the Render dashboard: New → Blueprint, connect
+this repository, deploy). The free plan has 512 MB of RAM and 0.1 CPU. The API fits, but GNNExplainer loads PyTorch,
+which does not, so the Blueprint sets `NEXUS_EXPLAINER=off` and the dashboard shows a note in its place; everything else
+works. CI runs the image the same way on every push (512 MB, 0.1 CPU, no Neo4j) and fails if peak memory reaches
+450 MB; it peaked at 406 MB when this was added. The image builds the small dataset (2,000 customers), so the demo's
+Model & Benchmarks tab shows that run's numbers, not the full-run results above. Free services sleep after 15 idle
+minutes and take about a minute to wake.
 
 ## API
 
