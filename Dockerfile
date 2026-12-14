@@ -13,7 +13,8 @@ RUN npm run build
 # linux/amd64: PyFlink 1.20 publishes no Linux arm64 wheel (Apple Silicon runs this image under emulation).
 # bookworm: Debian 13 (trixie) no longer ships OpenJDK 17.
 FROM --platform=linux/amd64 python:3.11-slim-bookworm
-RUN apt-get update && apt-get install -y --no-install-recommends openjdk-17-jre-headless \
+# libgomp1: the OpenMP runtime LightGBM links against (not in the slim image)
+RUN apt-get update && apt-get install -y --no-install-recommends openjdk-17-jre-headless libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY requirements.txt .
