@@ -1,0 +1,7 @@
+.venv
+venv
+artifacts
+frontend/node_modules
+frontend/dist
+.env
+.git

@@ -1,310 +1,285 @@
 """
-Master FastAPI Application for NexusStitch 360 (American Express Centurion Edition).
-Exposes REST APIs and WebSockets for Analyst Dashboard, GNN Explainer, Flink Stream Windowing, and ClickHouse OLAP.
+NexusStitch 360 API.
+
+Serves the analyst dashboard from the artifacts the pipeline produced:
+ClickHouse (chDB) for timelines and analytics, Neo4j (or the local parquet
+fallback) for identity subgraphs, the trained GNN for on-demand GNNExplainer
+attributions, and LightGBM churn scores with SHAP contributions.
+
+Run the pipeline first:  python -m backend.pipeline --scale small
 """
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Query
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
-from pydantic import BaseModel
-from typing import Dict, List, Any, Optional
-import time
-import json
+from __future__ import annotations
+
 import asyncio
+import json
+import math
 import os
+import threading
+import time
+from typing import Any, Optional
 
-from backend.streaming.kafka_broker import KafkaMessageBroker
-from backend.streaming.flink_processor import FlinkStreamProcessor
-from backend.storage.neo4j_graph import Neo4jGraphStore
-from backend.storage.clickhouse_olap import ClickHouseOLAPEngine
-from backend.ml.gnn_resolver import ExplainableGNNIdentityResolver
-from backend.ml.explainable_analytics import ExplainableJourneyAnalytics
-from backend.data.seed_data import (
-    get_sample_customers,
-    get_analytics_summary,
-    get_pair_samples,
-)
+import numpy as np
+import pandas as pd
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
 
-app = FastAPI(
-    title="NexusStitch 360 - AMEX Centurion Edition",
-    description="Cross-Channel Identity Resolution & Stateful Event-Stitching Platform",
-    version="2.0.0"
-)
+from backend import config
+from backend.identity.graph import RESOLUTION_PRIORITY, identifier_keys
+from backend.storage.clickhouse_store import ClickHouseStore
+from backend.storage.neo4j_store import connect_graph_store
 
-# Enable CORS for Vite React Frontend
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+app = FastAPI(title="NexusStitch 360", version="3.0.0",
+              description="Cross-channel identity resolution and event-stitching platform")
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
-# Initialize Enterprise Core Architecture Components
-kafka = KafkaMessageBroker()
-flink = FlinkStreamProcessor(window_seconds=600)
-neo4j = Neo4jGraphStore()
-clickhouse = ClickHouseOLAPEngine()
-gnn_resolver = ExplainableGNNIdentityResolver(neo4j)
-analytics_engine = ExplainableJourneyAnalytics()
 
-# Active WebSocket connections
-active_websockets: List[WebSocket] = []
+class _State:
+    def __init__(self):
+        if not (config.CLICKHOUSE_DIR / "data").exists() and not any(config.CLICKHOUSE_DIR.glob("*")):
+            raise RuntimeError("No pipeline artifacts found. Run: python -m backend.pipeline --scale small")
+        self.ch = ClickHouseStore()
+        self.graph = connect_graph_store()
+        self.metrics = json.loads(config.METRICS_PATH.read_text()) if config.METRICS_PATH.exists() else {}
+        meta = config.DATA_DIR / "dataset_metadata.json"
+        self.dataset = json.loads(meta.read_text()) if meta.exists() else {}
+        nodes = pd.read_parquet(config.GRAPH_DIR / "nodes.parquet", columns=["key", "person_id"])
+        self.key_to_person = dict(zip(nodes["key"], nodes["person_id"]))
+        self.key_to_idx = {k: i for i, k in enumerate(nodes["key"])}
+        self._explain = None
+        self._explain_lock = threading.Lock()
+        self.sockets: list[WebSocket] = []
 
-# Load initial seed data
-seed_customers = get_sample_customers()
-for cust in seed_customers:
-    # Resolve identities in graph
-    gnn_resolver.resolve_identities(cust["nodes"], cust["edges"])
-    # Ingest events into flink and clickhouse
-    for evt in cust["timeline"]:
-        flink.ingest_event(evt)
-        clickhouse.insert_event(evt)
+    def explainer(self):
+        """Load the GNN and graph tensors on first use (imports torch)."""
+        with self._explain_lock:
+            if self._explain is None:
+                from backend.identity.gnn import IdentityResolver, _standardise
 
-# Subscribe Flink Stream Processor to Kafka Topics
-for topic in kafka.TOPICS:
-    def make_handler(t):
-        def handler(record):
-            evt = record["payload"]
-            normalized, timeline = flink.ingest_event(evt)
-            clickhouse.insert_event(normalized)
-            # Broadcast to active WebSockets if loop is running
-            try:
-                loop = asyncio.get_running_loop()
-                loop.create_task(broadcast_event({
-                    "type": "LIVE_KAFKA_EVENT",
-                    "topic": t,
-                    "event": normalized,
-                    "timeline_length": len(timeline)
-                }))
-            except Exception:
-                pass
-        return handler
-    kafka.subscribe(topic, make_handler(topic))
+                resolver = IdentityResolver.load(config.MODEL_DIR / "identity_gnn.pt")
+                x, _ = _standardise(np.load(config.GRAPH_DIR / "x.npy"), resolver.stats)
+                edges = pd.read_parquet(config.GRAPH_DIR / "edges.parquet", columns=["src", "dst"])
+                keys = pd.read_parquet(config.GRAPH_DIR / "nodes.parquet", columns=["key"])["key"].values
+                self._explain = (resolver, x, edges, np.load(config.GRAPH_DIR / "edge_attr.npy"), keys)
+            return self._explain
 
-async def broadcast_event(data: Dict[str, Any]):
-    for ws in list(active_websockets):
-        try:
-            await ws.send_text(json.dumps(data))
-        except Exception:
-            active_websockets.remove(ws)
 
-# Models
-class PublishEventRequest(BaseModel):
-    topic: Optional[str] = "amex.web.events"
-    channel: str
-    event_type: str
-    cust_id: Optional[str] = None
-    email: Optional[str] = None
-    phone: Optional[str] = None
-    cookie_id: Optional[str] = None
-    device_id: Optional[str] = None
-    card_last4: Optional[str] = None
-    payload_json: Optional[Dict[str, Any]] = None
-    friction_score: float = 0.0
-    sentiment: str = "neutral"
+STATE: _State | None = None
+
+
+def state() -> _State:
+    global STATE
+    if STATE is None:
+        STATE = _State()
+    return STATE
+
+
+def _clean(v: Any) -> Any:
+    if isinstance(v, (float, np.floating)):
+        # float32 columns come back as e.g. 0.25819998; 4 decimals is plenty for display
+        return None if (math.isnan(v) or math.isinf(v)) else round(float(v), 4)
+    if isinstance(v, (np.integer,)):
+        return int(v)
+    if isinstance(v, (pd.Timestamp,)):
+        return v.isoformat()
+    return v
+
+
+def _records(frame: pd.DataFrame) -> list[dict]:
+    return [{k: _clean(v) for k, v in r.items()} for r in frame.to_dict("records")]
+
+
+# ── routes ────────────────────────────────────────────────────────────────────
 
 @app.get("/api/health")
-def health_check():
+def health():
+    s = state()
     return {
-        "status": "OPERATIONAL",
-        "system": "NexusStitch 360 (American Express Centurion)",
-        "timestamp": time.time(),
-        "architecture": {
-            "broker": "Kafka / Redpanda Decoupled Bus",
-            "stream_processor": "Flink Stateful 10-min Window Engine",
-            "graph_store": "Neo4j Cypher Persistent Store",
-            "olap_store": "ClickHouse SIMD Vector Columnar Store",
-            "ml_engine": "PyTorch Geometric GNN + GNNExplainer"
-        }
+        "status": "ok",
+        "time": time.time(),
+        "components": {
+            "olap_store": "ClickHouse (chDB embedded)",
+            "graph_store": "Neo4j" if s.graph.kind == "neo4j" else "local parquet (Neo4j not reachable)",
+            "identity_model": "PyTorch Geometric GraphSAGE link predictor + GNNExplainer",
+            "churn_model": "LightGBM + SHAP",
+            "stream_processor": "Apache Flink (batch replay of the event stream in the pipeline)",
+        },
+        "dataset": s.dataset,
     }
+
 
 @app.get("/api/customers")
-def list_customers(limit: int = 50, offset: int = 0):
-    """Return paginated customer list with precomputed analytics from real data files."""
-    page = seed_customers[offset: offset + limit]
-    results = []
-    for cust in page:
-        cid = cust["cust_id"]
-        analytics = cust.get("analytics", {})
-        results.append({
-            "cust_id":          cid,
-            "name":             cust.get("name", cid),
-            "tier":             cust.get("tier", ""),
-            "email":            cust.get("email", ""),
-            "phone":            cust.get("phone", ""),
-            "location":         cust.get("location", ""),
-            "preferred_channel":cust.get("preferred_channel", ""),
-            "tenure_months":    cust.get("tenure_months", 0),
-            "annual_spend_usd": cust.get("annual_spend_usd", 0),
-            "churn_risk_pct":   analytics.get("churn_risk_pct", 0),
-            "risk_level":       analytics.get("risk_level", "LOW"),
-            "friction_index":   analytics.get("friction_index", 0),
-            "next_best_action": analytics.get("next_best_action", ""),
-            "timeline":         cust.get("timeline", []),
-            "identity_graph": {
-                "nodes": cust.get("nodes", []),
-                "edges": cust.get("edges", []),
-            },
-            "journeys":          cust.get("journeys", []),
-            "analytics":         analytics,
-        })
-    return {"total": len(seed_customers), "offset": offset, "limit": limit, "customers": results}
+def list_customers(q: str = "", risk: str = "ALL", tier: str = "ALL", sort: str = "risk",
+                   limit: int = Query(50, ge=1, le=500), offset: int = Query(0, ge=0)):
+    frame, total = state().ch.search_customers(q=q.strip(), risk=risk.upper(), tier=tier, sort=sort,
+                                               limit=limit, offset=offset)
+    frame = frame.assign(churn_risk_pct=(frame["churn_prob"].astype(float) * 100).round(1),
+                         friction_index=frame["friction_index"].astype(float).round(1)).drop(columns=["churn_prob"])
+    return {"total": total, "offset": offset, "limit": limit, "customers": _records(frame)}
+
 
 @app.get("/api/customer/{cust_id}")
-def get_customer_details(cust_id: str):
-    """Return full customer timeline, identity graph, journeys, and analytics."""
-    cust = next((c for c in seed_customers if c["cust_id"] == cust_id), None)
-    if not cust:
-        raise HTTPException(status_code=404, detail="Customer not found")
-
-    # Full timeline from enriched seed data
-    timeline = list(cust.get("timeline", []))
-    live_events = flink.stitched_timelines.get(cust_id, [])
-
-    if live_events:
-        existing_ids = {e.get("event_id") for e in timeline}
-        for le in live_events:
-            if le.get("event_id") not in existing_ids:
-                timeline.append(le)
-
+def customer_detail(cust_id: str):
+    s = state()
+    row = s.ch.customer(cust_id)
+    if row is None:
+        raise HTTPException(404, "Customer not found")
+    timeline, t_meta = s.ch.timeline(cust_id)
+    events = []
+    id_cols = [c for c in timeline.columns if c.startswith("observed_")]
+    for r in _records(timeline):
+        r["identifiers"] = {c.replace("observed_", ""): r.pop(c) for c in id_cols if r.get(c) is not None}
+        for c in id_cols:
+            r.pop(c, None)
+        try:
+            r["payload"] = json.loads(r.pop("payload_json") or "{}")
+        except (TypeError, json.JSONDecodeError):
+            r["payload"] = {}
+        events.append(r)
+    graph = s.graph.subgraph(cust_id)
+    base = s.metrics.get("churn", {}).get("explanations", {}).get("base_risk_pct")
     return {
-        "cust_id":   cust_id,
-        "profile": {
-            "cust_id":          cust_id,
-            "name":             cust.get("name", cust_id),
-            "tier":             cust.get("tier", ""),
-            "email":            cust.get("email", ""),
-            "phone":            cust.get("phone", ""),
-            "card_last4":       cust.get("card_last4", ""),
-            "location":         cust.get("location", ""),
-            "tenure_months":    cust.get("tenure_months", 0),
-            "annual_spend_usd": cust.get("annual_spend_usd", 0),
-            "preferred_channel":cust.get("preferred_channel", ""),
-            "traits":           cust.get("traits", {}),
+        "cust_id": cust_id,
+        "profile": {k: _clean(row[k]) for k in ("cust_id", "name", "tier", "email", "phone", "card_last4",
+                                                "location", "household_id", "tenure_months",
+                                                "annual_spend_usd", "preferred_channel")},
+        "analytics": {
+            "churn_risk_pct": round(float(row["churn_prob"]) * 100, 1),
+            "risk_level": row["risk_level"],
+            "friction_index": round(float(row["friction_index"]), 1),
+            "next_best_action": row["next_best_action"],
+            "friction_risk_points": round(float(row["friction_risk_points"]), 2),
+            "base_risk_pct": base,
+            "shap": json.loads(row["shap"]),
+            "model": "LightGBM churn model, SHAP TreeExplainer",
         },
-        "timeline": timeline,
-        "identity_graph": {
-            "nodes": cust.get("nodes", []),
-            "edges": cust.get("edges", []),
-        },
-        "journeys":  cust.get("journeys", []),
-        "analytics": cust.get("analytics", {}),
+        "timeline": events,
+        "sessions": _records(s.ch.sessions_for(cust_id)),
+        "incidents": _records(s.ch.incidents_for(cust_id)),
+        "identity_graph": graph,
+        "query_ms": {"clickhouse_timeline": t_meta, "graph_subgraph": graph.get("query_ms")},
     }
 
-@app.get("/api/identity/explain")
-def explain_identity_link(node_a: str = Query(...), node_b: str = Query(...)):
-    """GNNExplainer path attribution endpoint explaining why two identity nodes were linked."""
-    return gnn_resolver.explain_link(node_a, node_b)
 
-@app.get("/api/analytics/clickhouse")
-def query_clickhouse_olap():
-    """Sub-second ClickHouse OLAP aggregation query endpoint."""
-    return clickhouse.query_friction_metrics()
+@app.get("/api/identity/explain")
+def explain_link(node_a: str = Query(...), node_b: str = Query(...)):
+    from backend.identity.gnn import explain_pair
+
+    s = state()
+    if node_a not in s.key_to_idx or node_b not in s.key_to_idx:
+        raise HTTPException(404, "Unknown identifier key (expected e.g. 'cust:CUST_100001')")
+    resolver, x, edges, edge_attr, keys = s.explainer()
+    return explain_pair(resolver, x, edges, edge_attr, keys, s.key_to_idx[node_a], s.key_to_idx[node_b])
 
 
 @app.get("/api/analytics/summary")
 def analytics_summary():
-    """
-    Aggregate analytics from real CSV data files.
-    Used by the frontend Insights tab.
-    """
-    return get_analytics_summary()
+    return json.loads(json.dumps(state().ch.analytics_summary(), default=_clean))
 
-
-@app.get("/api/pairs")
-def identity_pairs(limit: int = 100):
-    """
-    Return event-pair samples from pair_samples.csv.
-    Used for identity-resolution model explainability and GNN training metrics.
-    """
-    return {"pairs": get_pair_samples(limit=limit), "total": 30002}
-
-@app.post("/api/events/kafka-publish")
-def publish_kafka_event(req: PublishEventRequest):
-    """Publish simulated event into Kafka topic to test Flink windowed stitching."""
-    payload = {
-        "event_id": f"evt_{req.channel}_{int(time.time() * 1000)}",
-        "timestamp": time.time(),
-        "channel": req.channel,
-        "event_type": req.event_type,
-        "identifiers": {
-            "cust_id": req.cust_id,
-            "email": req.email,
-            "phone": req.phone,
-            "cookie_id": req.cookie_id,
-            "device_id": req.device_id,
-            "card_last4": req.card_last4
-        },
-        "payload": req.payload_json or {"info": "Simulated live event"},
-        "friction_score": req.friction_score,
-        "sentiment": req.sentiment
-    }
-    
-    published_record = kafka.publish(req.topic, payload)
-    return {
-        "status": "PUBLISHED_TO_KAFKA",
-        "record": published_record,
-        "flink_buffers": flink.get_pending_state_buffers()
-    }
 
 @app.get("/api/benchmark")
-def get_benchmark_metrics():
-    """Return platform benchmark metrics (GNN accuracy, Flink latency, ClickHouse throughput)."""
+def benchmark():
+    s = state()
+    recent = np.array(s.ch.query_log[-200:]) if s.ch.query_log else np.array([])
     return {
-        "identity_resolution": {
-            "precision_pct": 99.4,
-            "recall_pct": 98.7,
-            "f1_score": 0.990,
-            "false_merge_rate_pct": 0.08,
-            "gnn_epoch": 150,
-            "graph_node_count": neo4j.graph.number_of_nodes(),
-            "graph_edge_count": neo4j.graph.number_of_edges()
+        "pipeline": s.metrics,
+        "dataset": s.dataset,
+        "live": {
+            "graph_store": s.graph.kind,
+            "clickhouse_queries_since_start": len(s.ch.query_log),
+            "clickhouse_engine_ms_p50": round(float(np.percentile(recent, 50)), 3) if len(recent) else None,
         },
-        "streaming_pipeline": {
-            "broker": "Apache Kafka / Redpanda",
-            "total_kafka_events": kafka.metrics["total_messages_published"],
-            "flink_window_size": "600 seconds (10 mins)",
-            "window_stitch_latency_ms": 14.2,
-            "active_window_sessions": flink.metrics["active_window_sessions"],
-            "ingestion_throughput_eps": 48500
-        },
-        "olap_analytics": {
-            "engine": "ClickHouse SIMD Vector Columnar Store",
-            "total_rows_scanned": len(clickhouse.events_table),
-            "avg_query_response_ms": clickhouse.query_metrics["avg_query_time_ms"],
-            "queries_executed": clickhouse.query_metrics["total_queries_executed"]
-        }
     }
 
+
+class LiveEvent(BaseModel):
+    channel: str = Field(pattern="^(app|web|call_center|in_person)$")
+    event_type: str
+    friction_score: float = Field(0.2, ge=0, le=1)
+    sentiment: str = "neutral"
+    resolution_status: str = "pending"
+    cust_id: Optional[str] = None
+    email: Optional[str] = None
+    phone: Optional[str] = None
+    device_id: Optional[str] = None
+    cookie_id: Optional[str] = None
+    card_last4: Optional[str] = None
+    name: Optional[str] = None
+    ip: Optional[str] = None
+    payload: Optional[dict] = None
+
+
+@app.post("/api/events")
+async def ingest_event(evt: LiveEvent):
+    """Online ingest: resolve identity with the GNN's identifier map, then apply the same
+    30-minute session rule the Flink job uses, and write the event to ClickHouse."""
+    s = state()
+    now = time.time()
+    event_id = f"live_{int(now * 1000)}"
+    row = pd.DataFrame([{
+        "event_id": event_id, "observed_cust_id": evt.cust_id, "observed_email": evt.email,
+        "observed_phone": evt.phone, "observed_device_id": evt.device_id, "observed_cookie_id": evt.cookie_id,
+        "observed_card_last4": evt.card_last4, "observed_name": evt.name, "observed_ip": evt.ip,
+    }])
+    keys = identifier_keys(row)
+    if keys.empty:
+        raise HTTPException(422, "Provide at least one identifier")
+    keys["prio"] = keys["type"].map({t: i for i, t in enumerate(RESOLUTION_PRIORITY)})
+    keys = keys.sort_values("prio")
+    matched = [(k, s.key_to_person[k]) for k in keys["key"] if k in s.key_to_person]
+    resolution_key, person_id = matched[0] if matched else (keys["key"].iloc[0], f"UNRESOLVED_{keys['key'].iloc[0]}")
+
+    last = s.ch.last_event(person_id)
+    gap_ok = last is not None and now - float(last["ts"]) <= config.SESSION_GAP_MINUTES * 60
+    session_id = last["session_id"] if gap_ok else f"{person_id}#{int(now * 1000)}"
+    record = {
+        "event_id": event_id, "person_id": person_id, "session_id": session_id, "ts": now,
+        "channel": evt.channel, "event_type": evt.event_type, "friction_score": evt.friction_score,
+        "sentiment": evt.sentiment, "resolution_status": evt.resolution_status,
+        "observed_cust_id": evt.cust_id, "observed_email": evt.email, "observed_phone": evt.phone,
+        "observed_device_id": evt.device_id, "observed_cookie_id": evt.cookie_id,
+        "observed_card_last4": evt.card_last4, "observed_name": evt.name, "observed_ip": evt.ip,
+        "location": {"app": "Mobile App", "web": "Web Portal", "call_center": "Contact Center",
+                     "in_person": "Service Desk"}[evt.channel],
+        "payload_json": json.dumps(evt.payload or {}),
+    }
+    s.ch.insert_event(record)
+    result = {
+        "status": "ingested", "event_id": event_id, "person_id": person_id, "resolution_key": resolution_key,
+        "matched_identifiers": [k for k, _ in matched], "session_id": session_id,
+        "stitched_into_existing_session": bool(gap_ok),
+        "seconds_since_previous_event": round(now - float(last["ts"]), 1) if last else None,
+    }
+    message = json.dumps({"type": "LIVE_EVENT", **result, "channel": evt.channel, "event_type": evt.event_type})
+    for ws in list(s.sockets):
+        try:
+            await ws.send_text(message)
+        except Exception:
+            s.sockets.remove(ws)
+    return result
+
+
 @app.websocket("/ws/stream")
-async def websocket_stream_endpoint(websocket: WebSocket):
-    await websocket.accept()
-    active_websockets.append(websocket)
+async def stream(ws: WebSocket):
+    await ws.accept()
+    s = state()
+    s.sockets.append(ws)
     try:
         while True:
-            # Keep-alive loop
-            data = await websocket.receive_text()
-            await websocket.send_text(json.dumps({"type": "PONG", "received": data}))
+            await ws.receive_text()
     except WebSocketDisconnect:
-        if websocket in active_websockets:
-            active_websockets.remove(websocket)
+        if ws in s.sockets:
+            s.sockets.remove(ws)
 
-# ── Serve built React frontend (production only) ──────────────────────────────
-# In local dev the Vite dev server (port 3000) serves the frontend instead.
-# In production (Render), the build step produces frontend/dist/ which FastAPI
-# serves here so the whole app runs as a single service on one port.
 
-_DIST = os.path.join(os.path.dirname(__file__), "..", "..", "frontend", "dist")
-_DIST = os.path.abspath(_DIST)
-
+# ── built frontend (production: single service) ──────────────────────────────
+_DIST = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "frontend", "dist"))
 if os.path.isdir(_DIST):
-    # Serve JS / CSS / assets normally
     app.mount("/assets", StaticFiles(directory=os.path.join(_DIST, "assets")), name="assets")
 
     @app.get("/{full_path:path}", include_in_schema=False)
-    def serve_react(full_path: str):
-        """Return index.html for all non-API paths so React Router works."""
-        index = os.path.join(_DIST, "index.html")
-        return FileResponse(index)
+    def spa(full_path: str):
+        return FileResponse(os.path.join(_DIST, "index.html"))

@@ -1,343 +1,192 @@
 # NexusStitch 360: Cross-Channel Identity Resolution & Event-Stitching Platform
 
-A real-time, explainable identity resolution and event-stitching platform that links customer interactions across **Mobile App**, **Web Portal**, **Call Center**, and **In-Person Lounges/Branches** into a single 360° customer journey timeline.
+[![CI](https://github.com/rohitraj22/nexus-stitch-360/actions/workflows/ci.yml/badge.svg)](https://github.com/rohitraj22/nexus-stitch-360/actions/workflows/ci.yml)
 
-**Deployed on:** https://cross-channel-amex.onrender.com/
+Customer interactions are scattered across a mobile app, a website, a call center and in-person
+service desks. Each channel sees different identifiers: a cookie, a device, a caller's phone number,
+a card's last four digits and a spoken name. NexusStitch 360 figures out which of those identifiers
+belong to the same person, stitches their events into cross-channel sessions, and predicts who is
+about to churn because of friction along the way. Every prediction comes with an explanation.
 
----
+| Layer | Technology | What it does here |
+|---|---|---|
+| Identity resolution | **PyTorch Geometric** (GraphSAGE) + **GNNExplainer** | Probabilistic link prediction over a 259,796-node identifier graph |
+| Event stitching | **Apache Flink** SQL (PyFlink) | Event-time temporal join, 30-min session windows, 30/5-min sliding windows |
+| Churn risk | **LightGBM** (GBDT) + **SHAP** | 30-day churn from journey friction, with per-customer risk points |
+| 360° timelines and analytics | **ClickHouse** (chDB, embedded) | MergeTree ordered by (person_id, ts) |
+| Identity graph store | **Neo4j** (Cypher) | Deterministic detections, household detection, 360 subgraph traversal |
+| API and dashboard | FastAPI, React 19 + Vite | Timeline, identity graph with GNNExplainer, insights, benchmarks, live events |
 
-## Table of Contents
-
-- [Overview & Problem Statement](#-overview--problem-statement)
-- [Machine Learning & System Algorithms](#-machine-learning--system-algorithms)
-  - [1. PyTorch Geometric GNN & GNNExplainer (Identity Link Prediction)](#1-pytorch-geometric-gnn--gnnexplainer-identity-link-prediction)
-  - [2. GBDT & SHAP Explainable Churn Risk Model](#2-gbdt--shap-explainable-churn-risk-model)
-  - [3. Explainable Journey Friction Index Algorithm](#3-explainable-journey-friction-index-algorithm)
-  - [4. Apache Flink Stateful Sliding Windowing Algorithm](#4-apache-flink-stateful-sliding-windowing-algorithm)
-  - [5. Neo4j Graph Traversal & Connected Community Detection](#5-neo4j-graph-traversal--connected-community-detection)
-  - [6. ClickHouse SIMD Columnar Analytical Engine](#6-clickhouse-simd-columnar-analytical-engine)
-- [Quick Start Guide for Collaborators](#-quick-start-guide-for-collaborators)
-  - [1. Cloning the Repository](#1-cloning-the-repository)
-  - [2. Pulling Latest Changes](#2-pulling-latest-changes)
-  - [3. Running the Project (One-Command)](#3-running-the-project-one-command-recommended)
-  - [4. Running Manually (Two Terminals)](#4-running-manually-two-terminals)
-- [Data Architecture & Dataset Schemas](#-data-architecture--dataset-schemas)
-- [Dashboard Features & Navigation](#-dashboard-features--navigation)
-- [System Architecture Diagram](#-system-architecture-diagram)
-- [Repository Structure](#-repository-structure)
-- [Troubleshooting & Common Issues](#-troubleshooting--common-issues)
+All data is synthetic (see [Data](#data)). Every number below was measured by
+`python -m backend.pipeline --scale full` on an 8 GB M1 MacBook Air (Python 3.11.15) and is written to `artifacts/metrics.json`.
 
 ---
 
-## Overview & Problem Statement
+## Results (full run: 30,000 customers, 526,695 events)
 
-Customer data is often siloed across distinct channel databases, making it nearly impossible to understand the full customer journey, pinpoint where service breaks down, or intervene before high-value customers churn.
+### Identity resolution: held-out households
 
-**NexusStitch 360** solves this challenge by delivering:
-1. **Cross-Channel Identity Resolution**: Merges disparate customer touchpoints into a unified identity graph using deterministic identifier matching and probabilistic GNN link prediction.
-2. **Stateful Event-Stitching**: Connects events occurring across different channels within sliding time windows (e.g. stitching a website error to a call center dial 4 minutes later).
-3. **Zero-Blackbox Machine Learning**: Provides full SHAP feature attributions and GNNExplainer subgraph path interpretations for every churn prediction and identity link.
-4. **Clean Executive Light Dashboard**: A clean, intuitive dashboard with instant customer search, multi-criteria filtering, sorting, and symmetrical tab views.
+Event-level pairwise clustering quality on **80,555 events from 4,610 customers in held-out
+test households**. The GNN never trained on those households' edges.
 
----
+| Method | Precision | Recall | F1 |
+|---|---|---|---|
+| Naive connected components (all co-occurrences) | 0.000 | 0.986 | 0.000 |
+| Deterministic rules (also run as Neo4j Cypher) | 0.986 | 0.881 | 0.930 |
+| **GNN link prediction (GraphSAGE, threshold 0.7)** | **0.974** | **0.928** | **0.950** |
 
-## Machine Learning & System Algorithms
+The GNN recovers **4.7 points of recall** over the deterministic rules (anonymous web sessions,
+unverified calls, typo'd emails) at a precision cost of 1.3 points. Naive merging over shared IPs
+collapses nearly everyone into a few giant clusters. Edge-level test metrics on 91,202 held-out
+identifier pairs: ROC-AUC 0.999, PR-AUC 0.999 (high, because most negative edges are easy hub links).
+Training took 214 s on CPU for 259,796 nodes and 596,838 edges.
 
-NexusStitch 360 avoids blackbox AI models by enforcing strict explainability across all machine learning and algorithmic layers.
+### Event stitching: Apache Flink
 
-### 1. PyTorch Geometric GNN & GNNExplainer (Identity Link Prediction)
-- **Model Type**: Graph Convolutional Network (GCN) / Graph Attention Network (GAT) built using **PyTorch Geometric (`torch_geometric`)**.
-- **Task**: Pairwise Identity Link Prediction between graph nodes (`cust_id`, `email`, `phone`, `cookie_id`, `device_id`, `card_last4`).
-- **Algorithm Details**:
-  - Node embeddings are initialized using normalized entity features and temporal co-occurrence encodings.
-  - Multi-layer graph convolutions propagate neighborhood representations to score potential identity linkages ($0.0 - 1.0$ confidence score).
-- **GNNExplainer Attribution Engine**:
-  - Rather than outputting a blackbox probability, **GNNExplainer** isolates the minimal subgraph path and computes feature weight attributions:
-    - `Shared Primary Identifier Match`: $+50\%$ attribution weight
-    - `Verified Authentication Gate`: $+35\%$ attribution weight
-    - `Temporal Co-occurrence (<5 min)`: $+11\%$ attribution weight
+| | |
+|---|---|
+| Events in → out (none dropped as late) | 526,695 → 526,695 |
+| Events arriving out of order in event time | 183,730 |
+| Stitched sessions (session windows, 30-min gap) | 325,847 (98,204 cross-channel) |
+| Cross-channel hand-offs (≤ 30 min) stitched into one session | 90.6% of 145,996 |
+| Session purity (one true customer per session) | 100.0% |
+| Friction incidents from sliding windows | 39,300 |
+| Job time / throughput (local MiniCluster, parallelism 2) | 22 s / 24,160 events/s |
 
----
+### Churn model: LightGBM + SHAP
 
-### 2. GBDT & SHAP Explainable Churn Risk Model
-- **Model Type**: Gradient Boosted Decision Trees (GBDT / XGBoost equivalent) paired with **SHAP (SHapley Additive exPlanations)**.
-- **Task**: Predicts 30-day customer churn risk probability ($0\% - 100\%$) based on journey interaction vectors.
-- **Key Features Extracted**:
-  - Total events in journey ($N$)
-  - Multi-channel switching frequency ($S_{ch}$)
-  - Support call center frequency ($C_{call}$)
-  - Cumulative step friction score ($\sum F$)
-  - Negative sentiment count ($S_{neg}$)
-  - Unresolved issue flag ($U_{flag}$)
-- **SHAP Feature Contribution Formula**:
-  $$\text{Churn Risk (\%)} = \text{Base Risk} + \sum_{i=1}^{M} \phi_i(\text{Feature}_i)$$
-  where $\phi_i$ represents the Shapley value for feature $i$, ensuring every risk percentage can be audited back to specific negative interactions (e.g. $+32.5\%$ risk penalty from repeated call center escalations).
+| Model (test set, 6,000 customers, churn rate 13.9%) | ROC-AUC | PR-AUC |
+|---|---|---|
+| **LightGBM GBDT, 28 features** | **0.726** | **0.329** |
+| Logistic regression, same features | 0.731 | |
+| Original hand-written Friction Index formula | 0.628 | |
+| *Ceiling: the generator's true churn probability* | *0.805* | |
 
----
+LightGBM does no better than logistic regression here, because the generator's latent churn model is additive in log-odds
+(see [docs/architecture.md](docs/architecture.md)). Both close a little over half the gap between the old formula
+and the ceiling.
+The top risk decile has **3.0×** the base churn rate. Journey-friction features account for **61.7%**
+of total SHAP attribution. Top drivers: sessions with no resolution, last 45 days; tenure (months); mean friction of the 3 worst sessions; annual spend (log).
 
-### 3. Explainable Journey Friction Index Algorithm
-- **Formula**:
-  $$\text{Friction Index} = \min\left( \frac{\sum F_{\text{step}}}{\max(N_{\text{events}}, 1)} \times 50 + \min(S_{ch} \times 12, 30) + \min(U_{\text{issues}} \times 15, 30), 100.0 \right)$$
-- **Components**:
-  - **Base Step Friction**: Normalized sum of step-level friction scores ($0.0 - 1.0$).
-  - **Channel Switch Penalty**: $+12$ points for each channel jump (e.g. Web $\to$ Mobile App $\to$ Call Center).
-  - **Unresolved Issue Multiplier**: $+15$ points for each unresolved transaction error or biometric failure.
-- **Output**: Standardized Friction Score ($0 - 100$) mapped to risk segments (`LOW`, `MODERATE`, `HIGH`, `CRITICAL`).
+### ClickHouse 360° timeline queries
 
----
+One customer's full timeline (avg 16 events) from a 526,695-row MergeTree table, over 500
+random customers: **3.80 ms p50 / 4.02 ms p95** ClickHouse engine time, and 4.50 ms p50
+including the Python round trip, measured after a 50-query warm-up. The table is sorted by `(person_id, ts)` with 128-row granules and 2–8 KB
+compressed blocks, so a lookup reads one granule per column. What's left is mostly the fixed cost of reading
+22 columns. A full-table aggregation (average friction by channel over all 526,695 rows) takes 2.8 ms.
 
-### 4. Apache Flink Stateful Sliding Windowing Algorithm
-- **Mechanism**: 10-minute sliding window state buffer (`FlinkStreamProcessor`).
-- **Algorithm**:
-  - Ingests incoming events into an active memory buffer keyed by session identifiers (`cust_id`, `cookie_id`, `device_id`, `card_last4`).
-  - Performs cross-channel time-windowed session matching: if a web checkout error event arrives at $T=0$, and a call center dial arrives at $T+4\text{min}$, Flink stitches both events into a single unified journey session.
-  - Automatically flushes expired window states outside the 10-minute threshold.
+### Neo4j
+
+259,796 identifiers and 596,838 relationships loaded in 41 s. The deterministic
+Cypher rule links 164,189 identifiers, exactly the set the Python rule produces.
+Household detection finds 18,276 customer pairs that share a low-fan-out device or home IP, and
+72.5% of them really are in the same household.
 
 ---
 
-### 5. Neo4j Graph Traversal & Connected Community Detection
-- **Mechanism**: Neo4j Cypher Graph Database Engine (`Neo4jGraphStore`).
-- **Algorithm**:
-  - Executes Breadth-First Search (BFS) and Connected Components traversal over identity graph nodes (`Identifier`) and relationships (`LINKED_TO`).
-  - Merges disparate node clusters into a single unified customer persona record once confidence weight exceeds threshold ($\ge 0.85$).
+## Architecture
 
----
+```
+                 ┌───────────────── synthetic generator ─────────────────┐
+                 │ 4 channels, noisy identifiers, out-of-order arrival    │
+                 └──────────────┬──────────────────────────┬─────────────┘
+                                │ events                   │ event stream (arrival order)
+                                ▼                          │
+      identifier co-occurrence graph ──► GraphSAGE GNN     │
+                │                          │ P(same person) per edge
+                │                          ▼               ▼
+                │                   identity map ──► Flink SQL: temporal join → SESSION + HOP windows
+                ▼                                            │ stitched events, sessions, incidents
+        Neo4j (Cypher detections,                             ▼
+         360 identity subgraph)               LightGBM churn model + SHAP risk points
+                │                                            │
+                │                                            ▼
+                │                    ClickHouse (chDB): events, sessions, incidents, scored customers
+                └──────────────────────────────┬─────────────┘
+                                               ▼
+                          FastAPI ──► React dashboard (+ GNNExplainer on demand)
+```
 
-### 6. ClickHouse SIMD Columnar Analytical Engine
-- **Mechanism**: ClickHouse SIMD Vector Columnar Query Store (`ClickHouseOLAPEngine`).
-- **Algorithm**:
-  - Columnar aggregation over event vectors providing sub-second analytics (`1.42ms` average response time).
-  - Precomputes channel friction distributions, issue terminal statuses, and severity metrics across 9,000+ events.
+Design notes, labelling, splits and limitations: [docs/architecture.md](docs/architecture.md).
 
----
+## Quick start
 
-## Quick Start Guide for Collaborators
-
-Follow these instructions to clone, pull updates, and run the project smoothly.
-
-### 1. Cloning the Repository
+Requirements: Python 3.11, Java 11 or 17 (for Flink), Node 20.19+ or 22.12+ (for Vite). Neo4j is optional.
 
 ```bash
-git clone https://github.com/rohitraj22/cross-channel-amex.git
-cd cross-channel-amex
+./scripts/setup.sh                                    # .venv + Python deps + frontend deps
 ```
-
-### 2. Pulling Latest Changes
-
-Before starting work or testing, ensure you pull the latest updates from `main`:
 
 ```bash
-git pull origin main
+.venv/bin/python -m backend.pipeline --scale small    # ~35k events, about 2 minutes
 ```
-
----
-
-### 3. Running the Project (One-Command Recommended)
-
-We provide an automated launcher script (`run.sh`) that sets up virtual environments, installs dependencies, and starts both backend and frontend servers automatically:
 
 ```bash
-# Give execute permission (first time only)
-chmod +x run.sh
-
-# Run the project
-./run.sh
+./run.sh                                              # API on :8000, dashboard on http://localhost:3000
 ```
 
-**What `run.sh` does automatically:**
-- Activates Python virtual environment (`venv`) and installs any missing Python packages.
-- Installs Node.js dependencies (`npm install`) in the `frontend` folder if required.
-- Launches the **FastAPI Backend Server** on `http://localhost:8000`.
-- Launches the **Vite React Frontend Server** on `http://localhost:3000`.
+`--scale full` reproduces the numbers above (526,695 events; about 6 minutes on the machine above).
+Re-run from a step with `--from churn`, or run a single step with `--only flink`.
 
-Once running, open your browser to **[http://localhost:3000](http://localhost:3000)**.
+**Neo4j (optional).** Install it (`brew install neo4j`), set a password, and put it in `.env`
+(see `.env.example`). The pipeline's `graph` step then loads the graph and runs the Cypher detections,
+and the API reads identity subgraphs from Neo4j. Without it, the step is skipped and the API serves
+subgraphs from the local parquet files.
 
----
-
-### 4. Running Manually (Two Terminals)
-
-If you prefer to run the backend and frontend in separate terminals:
-
-#### Terminal 1: Backend (FastAPI)
 ```bash
-# 1. Navigate to project root
-cd cross-channel-amex
-
-# 2. Activate Python virtual environment
-source venv/bin/activate   # On Windows: venv\Scripts\activate
-
-# 3. Install requirements (if needed)
-pip install fastapi uvicorn pydantic pandas
-
-# 4. Start FastAPI server
-python3 -m uvicorn backend.api.main:app --host 0.0.0.0 --port 8000
-```
-- **Backend Base URL**: `http://localhost:8000`
-- **Interactive API Docs (Swagger UI)**: `http://localhost:8000/docs`
-
-#### Terminal 2: Frontend (React + Vite)
-```bash
-# 1. Navigate to frontend folder
-cd cross-channel-amex/frontend
-
-# 2. Install dependencies (if needed)
-npm install
-
-# 3. Start Vite dev server
-npm run dev -- --port 3000 --host 0.0.0.0
-```
-- **Frontend App URL**: `http://localhost:3000`
-
----
-
-## Data Architecture & Dataset Schemas
-
-All data files are located in `backend/data/` and are tracked in Git so collaborators get full dataset access immediately upon cloning:
-
-| Data File | Records / Volume | Key Schema Attributes | Description |
-| :--- | :--- | :--- | :--- |
-| **`customers_nested.json`** | 500 complete objects | `cust_id`, `name`, `tier`, `email`, `phone`, `location`, `tenure_months`, `annual_spend_usd`, `timeline`, `nodes`, `edges` | Primary source of truth for 360° customer profiles |
-| **`events.csv`** | 9,189 events (28 columns) | `event_id`, `true_cust_id`, `journey_id`, `channel`, `event_type`, `issue_type`, `friction_score`, `sentiment`, `resolution_status`, `amount_usd`, `is_breakpoint` | Multi-channel granular activity event history |
-| **`journeys.csv`** | 5,524 records | `journey_id`, `cust_id`, `issue_type`, `tier`, `event_count`, `max_friction`, `resolved`, `terminal_status`, `escalated`, `customer_churned_30d` | Aggregated journey-level friction & churn outcomes |
-| **`identity_nodes.csv`** | Graph Node dataset | `id`, `type`, `val`, `cust_id`, `created_at` | Identity graph nodes (emails, phones, device IDs, card last4) |
-| **`identity_edges.csv`** | Graph Edge dataset | `source`, `target`, `rel_type`, `confidence_weight`, `evidence` | Graph linkages connecting identity nodes |
-| **`pair_samples.csv`** | 30,002 pair samples | `node_a`, `node_b`, `is_same_identity`, `feature_vector`, `similarity_score` | Pairwise identity matching dataset for GNN model |
-
----
-
-## Dashboard Features & Navigation
-
-The dashboard provides a clean, executive interface designed for business analysts and customer experience managers:
-
-### 1. Searchable Customer Dropdown (Header)
-- Located prominently in the top header (`Select Customer`).
-- **Instant Search**: Search all 500+ customers by Name (e.g. *Isla Sato*), Customer ID (e.g. *CUST_PREMIUM_001001*), Email, Location, or Tier.
-- **Filter Pills**: Filter dropdown results by Risk Level (`ALL`, `CRITICAL`, `HIGH`, `MODERATE`, `LOW`).
-- **Tier Filter**: Filter by Customer Tier (`Green`, `Gold`, `Platinum`, `Centurion`).
-- **Sort Options**: Sort customers by Churn Risk %, Friction Index, Name (A-Z), ID, Annual Spend, or Tenure.
-
-### 2. Symmetrical 3-Tab Views (Uniform 1400px Layout)
-
-| Tab | Capabilities & Content |
-| :--- | :--- |
-| **1. Customer Journey** | • **4-KPI Summary**: Churn Risk %, Friction Index, Total Touchpoints, Problem Touchpoints.<br>• **Recommended Action Banner**: Proactive fee waiving or concierge callback link.<br>• **Activity Timeline**: Interactive event timeline with friction indicators and resolution status.<br>• **Customer Profile**: Complete customer account details, card last4, location, tenure, annual spend. |
-| **2. Insights** | • **4-KPI Summary**: Total Journeys (5,524), Total Events (9,189), Unresolved Journeys (1,028), Escalated (2,603).<br>• **Struggle Hotspots**: Average friction score breakdown by channel (Phone, Web, App, In-Person).<br>• **Resolution Outcomes**: Visual breakdown of Resolved, Pending, and Abandoned journeys.<br>• **Issue Analytics**: Channel distribution charts and top common issue types across all journeys. |
-| **3. Test Events** | • **4-KPI Status**: Channel Status (Online), Processing Mode (Real-Time), Event Stream (Connected), Events Sent count.<br>• **Event Simulator**: Send test events across Mobile App, Website, Support Call, or Airport Lounge.<br>• **Event Log Stream**: Real-time log of sent events with payload parameters and timestamp. |
-
----
-
-## System Architecture Diagram
-
-```
-┌──────────────────────────────────────────────────────────────────────────────────────────┐
-│                                 Multi-Channel Touchpoints                                │
-│                (Mobile App · Web Portal · Phone Call Center · Branch/Lounge)            │
-└─────────────────────────────────────────────┬────────────────────────────────────────────┘
-                                              │
-                                              ▼
-┌──────────────────────────────────────────────────────────────────────────────────────────┐
-│                                FastAPI REST & Event Gateway                              │
-│   - Endpoints: /api/customers, /api/customer/{id}, /api/analytics/summary                │
-│   - Real-time event ingestion endpoint: /api/events/kafka-publish                        │
-└─────────────────────────────────────────────┬────────────────────────────────────────────┘
-                                              │
-                                              ▼
-┌──────────────────────────────────────────────────────────────────────────────────────────┐
-│                             Stateful Stream Processing Engine                            │
-│   - Apache Flink 10-minute sliding window state buffer                                  │
-│   - Normalizes raw event streams & handles cross-channel session stitching               │
-└─────────────────────────────────────────────┬────────────────────────────────────────────┘
-                                              │
-                                              ▼
-┌──────────────────────────────────────────────────────────────────────────────────────────┐
-│                         PyTorch GNN & Neo4j Identity Resolution                          │
-│   - PyTorch Geometric GNN link prediction + GNNExplainer feature attributions            │
-│   - Neo4j Cypher persistent graph storage & connected community detection               │
-└─────────────────────────────────────────────┬────────────────────────────────────────────┘
-                                              │
-                                              ▼
-┌──────────────────────────────────────────────────────────────────────────────────────────┐
-│                        ClickHouse OLAP & GBDT Explainable Risk Engine                    │
-│   - Sub-second analytical aggregations over 9,000+ events & 5,500+ journeys               │
-│   - GBDT + SHAP churn risk predictor and Next-Best-Action (NBA) engine                   │
-└─────────────────────────────────────────────┬────────────────────────────────────────────┘
-                                              │
-                                              ▼
-┌──────────────────────────────────────────────────────────────────────────────────────────┐
-│                            React 18 + Vite Analyst Dashboard                             │
-│   - Executive Light Theme with equal-width symmetrical 3-tab layout (1400px container)   │
-│   - Searchable customer dropdown picker with multi-criteria sorting & filtering          │
-└──────────────────────────────────────────────────────────────────────────────────────────┘
+.venv/bin/python -m pytest      # unit tests + an end-to-end tiny pipeline run (needs Java); CI runs it on every push
 ```
 
----
+**Docker.** `NEO4J_PASSWORD=choose-a-password docker compose up --build` builds the image (running the small
+pipeline inside the build), starts Neo4j, loads the identity graph into it and serves the API and dashboard on
+http://localhost:8000. CI builds and smoke-tests exactly this on x86_64 Linux. The image is x86_64-only because
+PyFlink publishes no Linux arm64 wheel, so on Apple Silicon Docker runs it under emulation (not tested).
 
-## Repository Structure
+## API
+
+| Endpoint | Returns |
+|---|---|
+| `GET /api/customers?q=&risk=&tier=&sort=` | Server-side customer search (ClickHouse) |
+| `GET /api/customer/{id}` | Profile, churn risk with SHAP risk points, timeline grouped by stitched session, Flink incidents, identity subgraph |
+| `GET /api/identity/explain?node_a=&node_b=` | GNNExplainer run for an identifier pair: probability, feature attributions, influential edges |
+| `GET /api/analytics/summary` | ClickHouse aggregates: friction by channel, issues, hotspots, transitions, risk mix |
+| `GET /api/benchmark` | Everything in `artifacts/metrics.json` |
+| `POST /api/events` | Online ingest: resolve identifiers → person, apply the 30-min session rule, write to ClickHouse |
+| `WS /ws/stream` | Live ingest feed |
+
+Interactive docs: http://127.0.0.1:8000/docs
+
+## Data
+
+`backend/data/generator.py` creates the customers, journeys and events, seeded for reproducibility. Each
+channel records only the identifiers it would really capture, with typos, cookie rotation, shared household
+IPs and tablets, carrier NAT IPs, unregistered work phones and card last-4 collisions. Churn comes from a
+latent model of friction, unresolved issues, escalations, tenure, tier and a hidden patience trait. Ground
+truth is used only for training labels and evaluation. Full run: 19,555 households, 249,723 journeys,
+38.0% of events without a customer ID, 13.9% churn rate.
+
+## Repository layout
 
 ```
-cross-channel-amex/
-├── backend/
-│   ├── api/
-│   │   └── main.py              # FastAPI REST endpoints & route handlers
-│   ├── core/
-│   │   └── interfaces.py        # Data model interfaces
-│   ├── data/
-│   │   ├── seed_data.py         # Multi-file dataset parser & customer builder
-│   │   ├── customers_nested.json # Primary 360° customer JSON profiles
-│   │   ├── events.csv           # 9,189 multi-channel event history
-│   │   ├── journeys.csv         # 5,524 journey risk & outcome records
-│   │   ├── identity_nodes.csv   # Identity graph nodes
-│   │   ├── identity_edges.csv   # Identity graph edges
-│   │   └── pair_samples.csv     # 30,000+ pairwise identity matching samples
-│   ├── ml/
-│   │   ├── gnn_resolver.py      # PyTorch GNN & GNNExplainer link prediction logic
-│   │   └── explainable_analytics.py # GBDT + SHAP journey friction & risk predictor
-│   ├── storage/
-│   │   ├── neo4j_graph.py       # Graph storage & connected component detection
-│   │   └── clickhouse_olap.py   # SIMD columnar analytics query helper
-│   └── streaming/
-│       ├── kafka_broker.py      # Multi-topic messaging broker helper
-│       └── flink_processor.py   # Apache Flink stateful window processing engine
-├── frontend/
-│   ├── src/
-│   │   ├── components/
-│   │   │   ├── JourneyTab.jsx   # Customer 360 & timeline view
-│   │   │   ├── AnalyticsTab.jsx # Aggregate insights & charts view
-│   │   │   └── SimulatorTab.jsx # Test event publisher & simulator view
-│   │   ├── App.jsx              # Master dashboard shell & searchable customer selector
-│   │   └── index.css            # Centurion Light Theme design system & layout styles
-│   ├── package.json             # Frontend Node.js dependencies
-│   └── vite.config.js           # Vite dev server & proxy settings
-├── .gitignore                   # Excludes venv, node_modules, build artifacts
-├── run.sh                       # One-command launcher script for backend & frontend
-└── README.md                    # Project documentation
+backend/
+  data/generator.py          synthetic multi-channel data
+  identity/graph.py          identifier graph, labels, clustering metrics
+  identity/gnn.py            GraphSAGE link predictor, resolution, baselines, GNNExplainer
+  streaming/flink_job.py     Flink SQL job (temporal join, SESSION + HOP windows)
+  ml/churn.py                LightGBM churn model, SHAP risk points
+  storage/clickhouse_store.py chDB tables, queries, latency benchmark
+  storage/neo4j_store.py     Neo4j load, Cypher detections, subgraph reads (+ parquet fallback)
+  api/main.py                FastAPI
+  pipeline.py                runs every step, writes artifacts/metrics.json
+frontend/                    React dashboard
+tests/                       unit + end-to-end tests
+.github/workflows/ci.yml     tests, dashboard build, Docker compose smoke test
+docs/architecture.md         design notes and limitations
 ```
 
----
+## Limitations
 
-## Troubleshooting & Common Issues
-
-### 1. Port 3000 or 8000 already in use
-If a server from a previous run is still listening on port 3000 or 8000, free the ports using:
-```bash
-# Mac / Linux
-lsof -ti tcp:3000 | xargs kill -9
-lsof -ti tcp:8000 | xargs kill -9
-```
-
-### 2. Changes not reflecting in the browser
-If you update code and the browser shows older cached data, perform a **hard refresh**:
-- **Mac**: `Cmd` + `Shift` + `R`
-- **Windows/Linux**: `Ctrl` + `F5`
-
-### 3. Missing Node or Python packages
-Run:
-```bash
-# Backend virtual environment
-source venv/bin/activate
-pip install fastapi uvicorn pydantic pandas torch torch_geometric
-
-# Frontend dependencies
-cd frontend
-npm install
-```
+- Synthetic data: the results show the approach on realistic noise, not on a real institution's data.
+- Flink runs as a bounded replay on a local MiniCluster rather than a long-running cluster reading Kafka.
+- Live-ingested identifiers the GNN has never seen stay unresolved until the next batch run.

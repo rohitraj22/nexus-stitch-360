@@ -1,360 +1,354 @@
-import React, { useState } from 'react';
+import { useMemo, useState } from 'react';
+import { Lightbulb, UserRound, Sigma, Layers, Siren, Clock } from 'lucide-react';
+import { RISK, RESOLUTION_BADGE, IDENTIFIER_FIELDS, RAISES, LOWERS, CHANNEL_ORDER } from '../utils/constants';
+import {
+  fmtInt, fmtNum, fmtPctValue, fmtPts, fmtDateTime, fmtTime, fmtDuration, fmtMoney, humanize, isNum, DASH,
+} from '../utils/format';
+import { Card, Kpi, RiskBadge, ChannelTag, IdChip, Meter, QueryTime } from './ui';
 
-const CHANNEL_COLORS = {
-  'web':       { label: 'Website',        dot: '#2563eb', badge: 'badge-blue'   },
-  'app':       { label: 'Mobile App',     dot: '#7c3aed', badge: 'badge-purple' },
-  'call_center':{ label: 'Support Call',  dot: '#dc2626', badge: 'badge-red'    },
-  'in_person': { label: 'In-Person',      dot: '#16a34a', badge: 'badge-green'  },
-};
+const SESSIONS_SHOWN = 8;
 
-const SENTIMENT_COLOR = {
-  happy:      '#16a34a', delighted: '#16a34a', satisfied: '#16a34a',
-  neutral:    '#64748b',
-  anxious:    '#d97706', frustrated: '#ea580c', angry: '#dc2626',
-};
-
-function toLabel(str) {
-  if (!str) return '';
-  return str.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
+function groupSessions(timeline, sessions) {
+  const meta = new Map((sessions || []).map(s => [s.session_id, s]));
+  const groups = new Map();
+  for (const e of timeline || []) {
+    const id = e.session_id || `unsessioned:${e.event_id}`;
+    if (!groups.has(id)) groups.set(id, []);
+    groups.get(id).push(e);
+  }
+  return [...groups.entries()].map(([id, events]) => {
+    events.sort((a, b) => a.ts - b.ts);
+    const m = meta.get(id);
+    const channels = [...new Set(events.map(e => e.channel))]
+      .sort((a, b) => CHANNEL_ORDER.indexOf(a) - CHANNEL_ORDER.indexOf(b));
+    const frictions = events.map(e => e.friction_score).filter(isNum);
+    return {
+      id,
+      events,
+      channels,
+      // Flink's session window ends one gap after the last event; show the span of the events themselves.
+      start: events[0]?.ts ?? m?.start,
+      end: events[events.length - 1]?.ts ?? m?.end,
+      maxFriction: m?.max_friction ?? (frictions.length ? Math.max(...frictions) : null),
+      nFailed: m?.n_failed ?? events.filter(e => e.resolution_status === 'failed').length,
+      nResolved: m?.n_resolved ?? events.filter(e => e.resolution_status === 'resolved').length,
+      fromFlink: Boolean(m),
+    };
+  }).sort((a, b) => b.start - a.start);
 }
 
-function timeAgo(ts) {
-  if (!ts) return '';
-  const now = Date.now() / 1000;
-  const diff = Math.max(0, now - ts);
-  if (diff < 60) return 'just now';
-  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
-  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
-  return `${Math.floor(diff / 86400)}d ago`;
+function eventIdentifiers(ids) {
+  if (!ids) return [];
+  const out = [];
+  const card = ids.card_last4;
+  const name = ids.name;
+  for (const [field, value] of Object.entries(ids)) {
+    if (value === null || value === undefined || value === '') continue;
+    if (field === 'card_last4' || field === 'name') continue;
+    out.push({ type: IDENTIFIER_FIELDS[field] || field, value: String(value), field });
+  }
+  if (card || name) {
+    out.push({ type: 'cardname', value: `${card || '????'}|${name || ''}`, field: 'card_last4/name' });
+  }
+  return out;
 }
 
-function FrictionBar({ score }) {
-  const pct = Math.min(100, Math.round((score || 0) * 100));
-  const color = pct > 70 ? '#dc2626' : pct > 40 ? '#d97706' : '#16a34a';
+function ProfileCard({ profile, analytics }) {
+  const rows = [
+    ['Email', profile.email],
+    ['Phone', profile.phone],
+    ['Card', profile.card_last4 ? `•••• ${profile.card_last4}` : null],
+    ['Location', profile.location],
+    ['Household', profile.household_id],
+    ['Tenure', isNum(profile.tenure_months) ? `${fmtInt(profile.tenure_months)} months` : null],
+    ['Annual spend', fmtMoney(profile.annual_spend_usd)],
+    ['Preferred channel', profile.preferred_channel ? <ChannelTag key="pc" channel={profile.preferred_channel} /> : null],
+  ];
   return (
-    <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 4 }}>
-      <div className="risk-bar" style={{ flex: 1 }}>
-        <div className="risk-fill" style={{ width: `${pct}%`, background: color }} />
+    <Card title="Profile" icon={UserRound}>
+      <div className="profile-head">
+        <div className="avatar" aria-hidden="true">
+          {(profile.name || profile.cust_id || '?').split(' ').map(p => p[0]).slice(0, 2).join('')}
+        </div>
+        <div>
+          <div className="profile-name">{profile.name || profile.cust_id}</div>
+          <div className="profile-badges">
+            <span className="mono text-muted small">{profile.cust_id}</span>
+            {profile.tier && <span className="badge badge-blue">{profile.tier}</span>}
+            <RiskBadge level={analytics.risk_level} />
+          </div>
+        </div>
       </div>
-      <span style={{ fontSize: 11, fontWeight: 600, color, fontFamily: 'monospace' }}>
-        {pct}%
-      </span>
+      <dl className="kv">
+        {rows.map(([k, v]) => (
+          <div key={k} className="kv-row">
+            <dt>{k}</dt>
+            <dd>{v ?? DASH}</dd>
+          </div>
+        ))}
+      </dl>
+    </Card>
+  );
+}
+
+function ActionBanner({ analytics }) {
+  const level = String(analytics.risk_level || '').toUpperCase();
+  const meta = RISK[level];
+  return (
+    <div className="action-banner" style={{ borderLeftColor: meta?.color || '#cbd5e1' }}>
+      <Lightbulb size={18} aria-hidden="true" />
+      <div>
+        <div className="action-title">Recommended next action</div>
+        <div>{analytics.next_best_action || 'No action recommended.'}</div>
+      </div>
     </div>
   );
 }
 
-export default function JourneyTab({ customer, apiBase }) {
-  const [expandedId, setExpandedId] = useState(null);
+function ShapPanel({ analytics }) {
+  const drivers = Array.isArray(analytics.shap) ? analytics.shap : [];
+  const predicted = analytics.churn_risk_pct;
+  const base = analytics.base_risk_pct;
+  const hasBase = isNum(predicted) && isNum(base);
+  const delta = hasBase ? predicted - base : null;
+  const shownSum = drivers.reduce((s, d) => s + (isNum(d.risk_points) ? d.risk_points : 0), 0);
+  const rest = hasBase ? delta - shownSum : null;
 
-  if (!customer) {
-    return (
-      <div className="empty">
-        <div style={{ fontSize: 28 }}>👈</div>
-        <div style={{ fontSize: 13, color: '#64748b' }}>Select a customer from the dropdown to view their journey.</div>
-      </div>
-    );
+  const rows = drivers.map(d => ({
+    key: d.feature,
+    label: d.label || humanize(d.feature),
+    value: d.value,
+    points: d.risk_points,
+    logOdds: d.shap_log_odds,
+  }));
+  if (isNum(rest) && Math.abs(rest) >= 0.005) {
+    rows.push({ key: '__rest', label: 'All other features (net)', points: rest, rest: true });
   }
-
-  const profile   = customer.profile   || customer;
-  const analytics = customer.analytics || {};
-  const rawTimeline = customer.timeline  || [];
-  const journeys  = customer.journeys  || [];
-  const identityGraph = customer.identity_graph || { nodes: customer.nodes || [], edges: customer.edges || [] };
-
-  // Sort activity timeline so the latest event appears first
-  const timeline = [...rawTimeline].sort((a, b) => {
-    const getTs = e => {
-      if (typeof e.timestamp === 'number' && e.timestamp > 0) return e.timestamp;
-      if (e.timestamp_iso) {
-        const parsed = new Date(e.timestamp_iso).getTime() / 1000;
-        if (!isNaN(parsed)) return parsed;
-      }
-      return 0;
-    };
-    return getTs(b) - getTs(a);
-  });
-
-  const churnPct  = analytics.churn_risk_pct ?? customer.churn_risk_pct ?? 0;
-  const frictionIdx = analytics.friction_index ?? customer.friction_index ?? 0;
-  const riskLevel = analytics.risk_level ?? customer.risk_level ?? 'LOW';
-  const nba       = analytics.next_best_action ?? customer.next_best_action ?? '';
-  const flagged   = timeline.filter(e => (e.friction_score || 0) > 0.6 || e.is_breakpoint);
-
-  const riskColor = riskLevel === 'CRITICAL' || riskLevel === 'Critical' ? '#dc2626'
-    : riskLevel === 'HIGH' || riskLevel === 'High' ? '#d97706' : '#16a34a';
-
-  const isNoAction = !nba || nba.toLowerCase().includes('no immediate action required') || nba.toLowerCase().includes('continue standard engagement');
-  const requiresAction = !isNoAction;
+  const maxAbs = Math.max(0.01, ...rows.map(r => Math.abs(r.points || 0)));
+  // Put the zero line in the middle only when contributions go both ways.
+  const hasPos = rows.some(r => r.points > 0);
+  const hasNeg = rows.some(r => r.points < 0);
+  const zero = hasPos && hasNeg ? 50 : hasNeg ? 100 : 0;
+  const span = hasPos && hasNeg ? 50 : 100;
 
   return (
-    <div>
-      {/* NBA Banner */}
-      {nba && (
-        <div
-          className={`alert-banner ${requiresAction ? ((riskLevel === 'CRITICAL' || riskLevel === 'Critical') ? '' : 'alert-banner-orange') : ''}`}
-          style={{
-            marginBottom: 20,
-            background: requiresAction ? undefined : '#f0fdf4',
-            borderColor: requiresAction ? undefined : '#bbf7d0',
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'flex-start', gap: 12 }}>
-            <span style={{ fontSize: 20, flexShrink: 0 }}>
-              {requiresAction ? ((riskLevel === 'CRITICAL' || riskLevel === 'Critical') ? '🚨' : '⚠️') : '✅'}
-            </span>
-            <div>
-              <div style={{ fontWeight: 600, color: requiresAction ? riskColor : '#16a34a', marginBottom: 3 }}>
-                {requiresAction ? 'Recommended Action' : 'Customer Status'}
-              </div>
-              <div style={{ fontSize: 13, color: requiresAction ? '#475569' : '#15803d', lineHeight: 1.6 }}>{nba}</div>
-            </div>
-          </div>
-          {requiresAction && (
-            <button
-              className="btn btn-primary"
-              onClick={() => alert(`Action Triggered for ${profile.name || profile.cust_id}:\n\n"${nba}"`)}
-              style={{ flexShrink: 0, fontSize: 12 }}
-            >
-              Act Now
-            </button>
-          )}
+    <Card
+      title="Why this risk score"
+      icon={Sigma}
+      subtitle={analytics.model || 'Churn model with SHAP explanations'}
+    >
+      {hasBase ? (
+        <div className="shap-equation">
+          <div><div className="eq-label">Base risk</div><div className="eq-value">{fmtPctValue(base, 2)}</div></div>
+          <div className="eq-op">+</div>
+          <div><div className="eq-label">Feature contributions</div><div className="eq-value">{fmtPts(delta)}</div></div>
+          <div className="eq-op">=</div>
+          <div><div className="eq-label">Predicted churn risk</div><div className="eq-value strong">{fmtPctValue(predicted)}</div></div>
         </div>
+      ) : (
+        <div className="text-muted small">Base risk is not available for this model run.</div>
       )}
 
-      {/* KPIs — Clean Light Mode */}
-      <div className="kpi-grid-4">
-        <div className="kpi-box">
-          <div style={{ fontSize: 11, color: '#64748b', marginBottom: 6 }}>Churn Risk</div>
-          <div style={{ fontSize: 26, fontWeight: 700, color: riskColor }}>
-            {churnPct.toFixed(0)}%
-          </div>
-        </div>
-        <div className="kpi-box">
-          <div style={{ fontSize: 11, color: '#64748b', marginBottom: 6 }}>Friction Index</div>
-          <div style={{ fontSize: 26, fontWeight: 700, color: '#d97706' }}>
-            {frictionIdx.toFixed(0)}<span style={{ fontSize: 13, color: '#64748b' }}>/100</span>
-          </div>
-        </div>
-        <div className="kpi-box">
-          <div style={{ fontSize: 11, color: '#64748b', marginBottom: 6 }}>Total Touchpoints</div>
-          <div style={{ fontSize: 26, fontWeight: 700, color: '#2563eb' }}>
-            {timeline.length}
-          </div>
-        </div>
-        <div className="kpi-box">
-          <div style={{ fontSize: 11, color: '#64748b', marginBottom: 6 }}>Problem Touchpoints</div>
-          <div style={{ fontSize: 26, fontWeight: 700, color: '#dc2626' }}>
-            {flagged.length}
-          </div>
-        </div>
+      <div className="shap-legend small text-muted">
+        <span><span className="swatch" style={{ background: RAISES }} /> raises risk</span>
+        <span><span className="swatch" style={{ background: LOWERS }} /> lowers risk</span>
       </div>
 
-      <div className="two-col" style={{ gap: 20 }}>
-
-        {/* Timeline */}
-        <div>
-          <div style={{ marginBottom: 14, display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-            <div style={{ fontSize: 13, fontWeight: 600, color: '#0f172a' }}>
-              Activity Timeline · {profile.name || profile.cust_id}
+      <div className="shap-rows">
+        {rows.map(r => {
+          const w = (Math.abs(r.points || 0) / maxAbs) * span;
+          const up = (r.points || 0) >= 0;
+          return (
+            <div key={r.key} className={`shap-row ${r.rest ? 'rest' : ''}`}
+              title={r.rest ? 'Remaining features combined, so the bars add up to predicted minus base risk' : `SHAP ${fmtNum(r.logOdds, 4)} log-odds`}>
+              <div className="shap-label">
+                <span>{r.label}</span>
+                {!r.rest && <span className="text-muted mono"> = {isNum(r.value) ? fmtNum(r.value, Number.isInteger(r.value) ? 0 : 2) : DASH}</span>}
+              </div>
+              <div className="shap-bar">
+                <div className="shap-axis" style={{ left: `${zero}%` }} />
+                <div
+                  className="shap-fill"
+                  style={{
+                    width: `${w}%`,
+                    left: up ? `${zero}%` : `${zero - w}%`,
+                    background: up ? RAISES : LOWERS,
+                    opacity: r.rest ? 0.45 : 1,
+                  }}
+                />
+              </div>
+              <div className="shap-value mono">{fmtPts(r.points)}</div>
             </div>
-            <div style={{ fontSize: 11, color: '#64748b' }}>
-              {timeline.length} events across {new Set(timeline.map(e => e.channel)).size} channels
-            </div>
-          </div>
+          );
+        })}
+      </div>
 
-          {timeline.length === 0 ? (
-            <div className="card card-p" style={{ textAlign: 'center', color: '#64748b', fontSize: 13 }}>
-              No timeline events found for this customer.
-            </div>
-          ) : (
-            <div className="timeline">
-              {timeline.map((evt, idx) => {
-                const ch = CHANNEL_COLORS[evt.channel] || { label: toLabel(evt.channel), dot: '#64748b', badge: 'badge-gray' };
-                const isFlagged = (evt.friction_score || 0) > 0.6 || evt.is_breakpoint;
-                const isOpen = expandedId === evt.event_id;
-                const sentColor = SENTIMENT_COLOR[(evt.sentiment || '').toLowerCase()] || '#64748b';
+      <p className="small text-muted note">
+        Risk points are SHAP log-odds contributions rescaled so they add up to predicted risk minus base risk
+        ({hasBase ? `${fmtPctValue(predicted)} − ${fmtPctValue(base, 2)} = ${fmtPts(delta)}` : 'n/a'}; small differences are rounding).
+        {isNum(analytics.friction_risk_points) && <> Friction-related features account for <strong>{fmtPts(analytics.friction_risk_points)}</strong>.</>}
+      </p>
+    </Card>
+  );
+}
 
-                return (
-                  <div key={(evt.event_id || 'evt') + '_' + idx} className="timeline-item">
-                    <div className="timeline-dot" style={{ borderColor: isFlagged ? '#dc2626' : ch.dot, background: isFlagged ? '#dc2626' : ch.dot }} />
-                    <div
-                      className="card card-p"
-                      onClick={() => setExpandedId(isOpen ? null : evt.event_id)}
-                      style={{ cursor: 'pointer', userSelect: 'none' }}
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
-                          <span className={`badge ${ch.badge}`}>{ch.label}</span>
-                          {isFlagged && <span className="badge badge-red">⚠ Issue</span>}
-                          {evt.resolution_status && evt.resolution_status !== 'resolved' && (
-                            <span className="badge badge-orange">
-                              {toLabel(evt.resolution_status)}
-                            </span>
-                          )}
-                        </div>
-                        <span style={{ fontSize: 11, color: '#64748b', flexShrink: 0 }}>
-                          {evt.timestamp_iso ? evt.timestamp_iso.slice(0, 16).replace('T', ' ') : timeAgo(evt.timestamp)}
-                        </span>
-                      </div>
-
-                      <div style={{ marginTop: 10 }}>
-                        <div style={{ fontSize: 14, fontWeight: 600, color: '#0f172a', marginBottom: 4 }}>
-                          {toLabel(evt.event_type)}
-                        </div>
-                        <div style={{ fontSize: 12, color: '#475569', lineHeight: 1.6 }}>
-                          {evt.issue_type ? toLabel(evt.issue_type) : (evt.location || ch.label)}
-                          {evt.amount_usd > 0 && (
-                            <span style={{ marginLeft: 8, color: '#2563eb', fontWeight: 600 }}>
-                              · ${evt.amount_usd.toLocaleString()}
-                            </span>
-                          )}
-                          {evt.agent_id && (
-                            <span style={{ marginLeft: 8, color: '#64748b' }}>· Agent: {evt.agent_id}</span>
-                          )}
-                        </div>
-                      </div>
-
-                      <div style={{ marginTop: 8, display: 'flex', alignItems: 'center', gap: 6 }}>
-                        <span style={{
-                          width: 6, height: 6, borderRadius: '50%',
-                          background: sentColor, display: 'inline-block', flexShrink: 0,
-                        }} />
-                        <span style={{ fontSize: 11, color: sentColor, fontWeight: 500 }}>
-                          {toLabel(evt.sentiment) || 'Unknown'}
-                        </span>
-                      </div>
-
-                      {(evt.friction_score || 0) > 0 && (
-                        <div>
-                          <div style={{ fontSize: 10, color: '#64748b', marginTop: 8 }}>Difficulty at this step</div>
-                          <FrictionBar score={evt.friction_score} />
-                        </div>
-                      )}
-
-                      {/* Expanded payload */}
-                      {isOpen && evt.payload && Object.keys(evt.payload).length > 0 && (
-                        <div style={{ marginTop: 12, paddingTop: 12, borderTop: '1px solid #e2e8f0' }}>
-                          <div style={{ fontSize: 11, fontWeight: 600, color: '#475569', marginBottom: 8 }}>Event Details</div>
-                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                            {Object.entries(evt.payload).map(([k, v]) => (
-                              <div key={k} style={{
-                                padding: '3px 8px', background: '#f8fafc', borderRadius: 6,
-                                fontSize: 11, border: '1px solid #e2e8f0',
-                              }}>
-                                <span style={{ color: '#64748b' }}>{toLabel(k)}: </span>
-                                <span style={{ color: '#0f172a', fontWeight: 500 }}>{String(v)}</span>
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-
-                      {(evt.payload && Object.keys(evt.payload).length > 0) && (
-                        <div style={{ marginTop: 8, fontSize: 11, color: '#2563eb', fontWeight: 500 }}>
-                          {isOpen ? '▲ Hide details' : '▼ View details'}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
+function EventRow({ e, sessionStart }) {
+  const ids = eventIdentifiers(e.identifiers);
+  const payload = e.payload && typeof e.payload === 'object' ? Object.entries(e.payload) : [];
+  return (
+    <li className="event-row">
+      <div className="event-time">
+        <div>{fmtTime(e.ts)}</div>
+        {isNum(sessionStart) && e.ts > sessionStart && <div className="text-muted small">+{fmtDuration(e.ts - sessionStart)}</div>}
+      </div>
+      <ChannelTag channel={e.channel} compact />
+      <div className="event-body">
+        <div className="event-head">
+          <strong>{humanize(e.event_type)}</strong>
+          {e.issue_type && <span className="text-muted small">{humanize(e.issue_type)}</span>}
+          {e.resolution_status && (
+            <span className={`badge ${RESOLUTION_BADGE[e.resolution_status] || 'badge-gray'}`}>{humanize(e.resolution_status)}</span>
           )}
+          {e.sentiment && <span className="text-muted small">Sentiment: {e.sentiment}</span>}
         </div>
+        <div className="event-meta">
+          <div className="event-friction">
+            <span className="text-muted small">Friction</span>
+            <Meter value={e.friction_score} color="#475569" label={fmtNum(e.friction_score, 2)} />
+          </div>
+          {e.location && <span className="small text-muted">{e.location}</span>}
+          {e.agent_id && <span className="small text-muted">Agent <span className="mono">{e.agent_id}</span></span>}
+          {isNum(e.duration_sec) && <span className="small text-muted">{fmtDuration(e.duration_sec)}</span>}
+          {isNum(e.amount_usd) && <span className="small text-muted">{fmtMoney(e.amount_usd)}</span>}
+        </div>
+        {ids.length > 0 && (
+          <div className="chip-row">
+            {ids.map(id => <IdChip key={`${id.field}:${id.value}`} type={id.type} value={id.value} />)}
+          </div>
+        )}
+        {payload.length > 0 && (
+          <div className="payload mono small">
+            {payload.map(([k, v]) => <span key={k}>{k}: {typeof v === 'object' ? JSON.stringify(v) : String(v)}</span>)}
+          </div>
+        )}
+      </div>
+    </li>
+  );
+}
 
-        {/* Right panel */}
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-
-          {/* Journey summary */}
-          {journeys.length > 0 && (
-            <div className="card card-p">
-              <div style={{ fontSize: 13, fontWeight: 600, color: '#0f172a', marginBottom: 14 }}>
-                Issue History
-              </div>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                {journeys.slice(0, 5).map((j, i) => (
-                  <div key={i} style={{
-                    padding: '10px 12px', borderRadius: 8,
-                    background: !j.resolved ? '#fef2f2' : '#f8fafc',
-                    border: `1px solid ${!j.resolved ? '#fecaca' : '#e2e8f0'}`,
-                  }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
-                      <span style={{ fontSize: 12, color: '#0f172a', fontWeight: 500 }}>
-                        {toLabel(j.issue_type)}
-                      </span>
-                      <span className={`badge ${j.resolved ? 'badge-green' : 'badge-red'}`} style={{ fontSize: 9 }}>
-                        {j.resolved ? 'Resolved' : 'Open'}
-                      </span>
-                    </div>
-                    <div style={{ fontSize: 11, color: '#64748b' }}>
-                      {j.event_count} events · {j.channel_count} channel{j.channel_count !== 1 ? 's' : ''}
-                      {j.escalated && <span style={{ color: '#d97706', marginLeft: 6 }}>· Escalated</span>}
-                    </div>
-                  </div>
-                ))}
-                {journeys.length > 5 && (
-                  <div style={{ fontSize: 11, color: '#64748b', textAlign: 'center' }}>
-                    +{journeys.length - 5} more journeys
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
-
-          {/* How we recognised this customer */}
-          {identityGraph.nodes.length > 0 && (
-            <div className="card card-p">
-              <div style={{ fontSize: 13, fontWeight: 600, color: '#0f172a', marginBottom: 6 }}>
-                How we recognised this customer
-              </div>
-              <div style={{ fontSize: 12, color: '#64748b', marginBottom: 12, lineHeight: 1.6 }}>
-                We matched their activity across channels using these identifiers.
-              </div>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
-                {identityGraph.nodes.slice(0, 8).map((n, i) => (
-                  <div key={i} style={{
-                    display: 'flex', justifyContent: 'space-between', alignItems: 'center',
-                    padding: '7px 10px', background: '#f8fafc', borderRadius: 8,
-                    border: '1px solid #e2e8f0',
-                  }}>
-                    <span style={{ fontSize: 11, color: '#64748b', textTransform: 'capitalize' }}>
-                      {toLabel(n.type)}
-                    </span>
-                    <span style={{ fontSize: 11, color: '#0f172a', fontFamily: 'monospace', maxWidth: 160, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                      {n.val}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {/* Profile */}
-          <div className="card card-p">
-            <div style={{ fontSize: 13, fontWeight: 600, color: '#0f172a', marginBottom: 12 }}>
-              Profile
-            </div>
-            {[
-              ['ID',        profile.cust_id],
-              ['Email',     profile.email],
-              ['Phone',     profile.phone],
-              ['Card',      profile.card_last4 ? `**** ${profile.card_last4}` : null],
-              ['Location',  profile.location],
-              ['Tenure',    profile.tenure_months ? `${profile.tenure_months} months` : null],
-              ['Spend/yr',  profile.annual_spend_usd ? `$${(profile.annual_spend_usd || 0).toLocaleString()}` : null],
-            ].filter(([, v]) => v).map(([k, v]) => (
-              <div key={k} style={{
-                display: 'flex', justifyContent: 'space-between',
-                padding: '7px 0', borderBottom: '1px solid #f1f5f9', fontSize: 12,
-              }}>
-                <span style={{ color: '#64748b' }}>{k}</span>
-                <span style={{ color: '#0f172a', fontFamily: 'monospace', maxWidth: 180, overflow: 'hidden', textOverflow: 'ellipsis', textAlign: 'right' }}>
-                  {v}
+function SessionTimeline({ detail, groups }) {
+  const [showAll, setShowAll] = useState(false);
+  const shown = showAll ? groups : groups.slice(0, SESSIONS_SHOWN);
+  return (
+    <Card
+      title="Journey timeline by stitched session"
+      icon={Layers}
+      subtitle="Events from every channel, grouped by the session the Flink job stitched them into"
+      right={<QueryTime meta={detail.query_ms?.clickhouse_timeline} />}
+    >
+      {groups.length === 0 && <div className="text-muted">No events recorded for this customer.</div>}
+      <ol className="session-list">
+        {shown.map(g => (
+          <li key={g.id} className="session">
+            <div className="session-head">
+              <div className="session-title">
+                <strong>{fmtDateTime(g.start)}</strong>
+                <span className="text-muted small">
+                  {fmtInt(g.events.length)} {g.events.length === 1 ? 'event' : 'events'}
+                  {g.end > g.start && <> over {fmtDuration(g.end - g.start)}</>}
                 </span>
+                {g.channels.length > 1 && <span className="badge badge-purple">Cross-channel</span>}
+                {!g.fromFlink && <span className="badge badge-gray" title="Ingested live, after the Flink batch run">Live</span>}
               </div>
-            ))}
-          </div>
-        </div>
+              <div className="session-stats">
+                <span className="channel-stack">{g.channels.map(c => <ChannelTag key={c} channel={c} compact />)}</span>
+                <span className="small text-muted">max friction {fmtNum(g.maxFriction, 2)}</span>
+                {g.nFailed > 0 && <span className="badge badge-red">{fmtInt(g.nFailed)} failed</span>}
+                {g.nResolved > 0 && <span className="badge badge-green">{fmtInt(g.nResolved)} resolved</span>}
+              </div>
+            </div>
+            <div className="session-id mono small text-muted">{g.id.startsWith('unsessioned:') ? 'no session' : g.id}</div>
+            <ul className="event-list">
+              {g.events.map(e => <EventRow key={e.event_id} e={e} sessionStart={g.start} />)}
+            </ul>
+          </li>
+        ))}
+      </ol>
+      {groups.length > SESSIONS_SHOWN && (
+        <button className="btn btn-outline btn-sm" onClick={() => setShowAll(s => !s)}>
+          {showAll ? 'Show fewer sessions' : `Show all ${fmtInt(groups.length)} sessions`}
+        </button>
+      )}
+    </Card>
+  );
+}
+
+function Incidents({ incidents }) {
+  return (
+    <Card
+      title="Flink friction incidents"
+      icon={Siren}
+      subtitle="Sliding-window alerts where a failed digital touch and an assisted-channel contact fall in the same window; overlapping windows are merged"
+    >
+      {incidents.length === 0 ? (
+        <div className="text-muted">No friction incidents detected for this customer.</div>
+      ) : (
+        <ul className="incident-list">
+          {[...incidents].sort((a, b) => b.start - a.start).map(inc => (
+            <li key={inc.incident_id} className="incident">
+              <div className="incident-head">
+                <Clock size={13} aria-hidden="true" />
+                <strong>{fmtDateTime(inc.start)}</strong>
+                <span className="text-muted small">to {fmtTime(inc.end)} · {fmtDuration(inc.end - inc.start)}</span>
+              </div>
+              <div className="incident-stats small">
+                <span>Max friction <strong>{fmtNum(inc.max_friction, 2)}</strong></span>
+                <span>Failed digital <strong>{fmtInt(inc.n_failed)}</strong></span>
+                <span>Assisted contacts <strong>{fmtInt(inc.n_assisted)}</strong></span>
+                <span>Alert windows <strong>{fmtInt(inc.windows)}</strong></span>
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+    </Card>
+  );
+}
+
+export default function JourneyTab({ detail }) {
+  const profile = detail.profile || {};
+  const analytics = detail.analytics || {};
+  const timeline = useMemo(() => detail.timeline || [], [detail.timeline]);
+  const groups = useMemo(() => groupSessions(timeline, detail.sessions), [timeline, detail.sessions]);
+  const incidents = detail.incidents || [];
+  const channelsUsed = new Set(timeline.map(e => e.channel)).size;
+  const crossChannel = groups.filter(g => g.channels.length > 1).length;
+
+  return (
+    <div className="stack">
+      <div className="kpi-grid-4">
+        <Kpi label="Churn risk (30 days)" value={fmtPctValue(analytics.churn_risk_pct)}>
+          <div className="kpi-sub"><RiskBadge level={analytics.risk_level} /></div>
+        </Kpi>
+        <Kpi
+          label="Friction index"
+          value={<>{fmtNum(analytics.friction_index, 1)}<span className="kpi-unit">/100</span></>}
+          sub={isNum(analytics.friction_risk_points) ? `friction drivers ${fmtPts(analytics.friction_risk_points)} of risk` : null}
+        />
+        <Kpi label="Touches" value={fmtInt(timeline.length)} sub={`across ${fmtInt(channelsUsed)} ${channelsUsed === 1 ? 'channel' : 'channels'}`} />
+        <Kpi label="Stitched sessions" value={fmtInt(groups.length)} sub={`${fmtInt(crossChannel)} cross-channel`} />
+      </div>
+
+      <ActionBanner analytics={analytics} />
+
+      <div className="grid-side">
+        <ProfileCard profile={profile} analytics={analytics} />
+        <ShapPanel analytics={analytics} />
+      </div>
+
+      <div className="grid-main-side">
+        <SessionTimeline detail={detail} groups={groups} />
+        <Incidents incidents={incidents} />
       </div>
     </div>
   );

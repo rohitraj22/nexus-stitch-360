@@ -86,3 +86,6 @@ pnpm-debug.log*
 # Keep Data Files Tracked
 !backend/data/
 !backend/data/*
+
+# NexusStitch pipeline outputs (regenerate with: python -m backend.pipeline)
+artifacts/

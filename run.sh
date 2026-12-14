@@ -1,60 +1,33 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# NexusStitch 360 launcher: sets up the environment, builds pipeline artifacts on first
+# run, then starts the FastAPI backend (port 8000) and the Vite dev server (port 3000).
+#
+#   ./run.sh               # small dataset (~35k events) if no artifacts exist yet
+#   SCALE=full ./run.sh    # full dataset (~527k events, about 6 minutes on an M1) on first run
+set -euo pipefail
+cd "$(dirname "$0")"
 
-# NexusStitch 360 - One-Command Launcher Script
-# Starts both FastAPI Backend (port 8000) and Vite React Frontend (port 3000)
+[ -x .venv/bin/python ] || ./scripts/setup.sh
 
-echo "=========================================================================="
-echo "          Launching NexusStitch 360 (AMEX Centurion Platform)            "
-echo "=========================================================================="
+for port in 8000 3000; do
+  if lsof -ti tcp:$port -sTCP:LISTEN >/dev/null 2>&1; then  # listeners only, not browser tabs
+    echo "Port $port is already in use; stop that process first (lsof -i tcp:$port -sTCP:LISTEN)."
+    exit 1
+  fi
+done
 
-# Check Python environment
-if [ ! -d "venv" ]; then
-    echo "Creating Python virtual environment..."
-    python3 -m venv venv
-    source venv/bin/activate
-    pip install fastapi uvicorn pydantic numpy networkx websockets torch --quiet
-else
-    source venv/bin/activate
+if [ ! -f artifacts/metrics.json ]; then
+  echo "No artifacts yet: running the pipeline (scale=${SCALE:-small})..."
+  .venv/bin/python -m backend.pipeline --scale "${SCALE:-small}"
 fi
 
-# Kill any previous processes on 8000 or 3000
-lsof -ti:8000 | xargs kill -9 2>/dev/null
-lsof -ti:3000 | xargs kill -9 2>/dev/null
+[ -d frontend/node_modules ] || npm install --prefix frontend
 
-# Start Backend Server in Background
-echo "Starting FastAPI Backend Server on http://127.0.0.1:8000 ..."
-python3 -m uvicorn backend.api.main:app --host 127.0.0.1 --port 8000 &
+.venv/bin/uvicorn backend.api.main:app --host 127.0.0.1 --port 8000 &
 BACKEND_PID=$!
-
-# Wait for backend to initialize
-sleep 2
-
-# Check Backend Health
-curl -s http://127.0.0.1:8000/api/health > /dev/null
-if [ $? -eq 0 ]; then
-    echo "✅ FastAPI Backend initialized successfully!"
-else
-    echo "⚠️ Backend starting up..."
-fi
-
-# Check Frontend Dependencies
-if [ ! -d "frontend/node_modules" ]; then
-    echo "Installing Frontend Dependencies..."
-    npm install --prefix frontend
-fi
-
-# Start Frontend Dev Server
-echo "Starting React Vite Frontend Server on http://localhost:3000 ..."
-npm run dev --prefix frontend -- --port 3000 --host 0.0.0.0 &
+npm run dev --prefix frontend -- --port 3000 --host 127.0.0.1 &
 FRONTEND_PID=$!
 
-echo "=========================================================================="
-echo "🚀 NexusStitch 360 is live!"
-echo "   - Frontend Analyst Dashboard: http://localhost:3000"
-echo "   - Backend REST & WebSockets: http://127.0.0.1:8000"
-echo "   - Interactive Swagger Docs:  http://127.0.0.1:8000/docs"
-echo "=========================================================================="
-echo "Press CTRL+C to stop both servers."
-
-trap "kill $BACKEND_PID $FRONTEND_PID 2>/dev/null; echo '\nServers stopped.'; exit" INT
+echo "Dashboard: http://localhost:3000   API docs: http://127.0.0.1:8000/docs   (Ctrl+C to stop)"
+trap 'kill $BACKEND_PID $FRONTEND_PID 2>/dev/null; echo; echo "stopped"; exit' INT TERM
 wait

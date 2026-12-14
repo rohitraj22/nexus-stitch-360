@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+defaults:
+  run:
+    shell: bash  # bash -eo pipefail
+
+jobs:
+  tests:
+    name: Python tests (unit + end-to-end tiny pipeline)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Install dependencies (same steps as scripts/setup.sh on Linux)
+        run: |
+          pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu
+          pip install -r requirements.txt
+          pip install --no-deps apache-flink==1.20.6 apache-flink-libraries==1.20.6
+      - name: Run tests
+        run: python -m pytest -q 2>&1 | tee pytest.log
+      - name: Report failure
+        if: failure()
+        run: |
+          tail -n 40 pytest.log 2>/dev/null | sed 's/%/%25/g' | awk 'BEGIN{printf "::error title=pytest tail::"} {printf "%s%%0A", $0} END{print ""}'
+
+  frontend:
+    name: Dashboard lint and build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
+
+  docker:
+    name: Docker compose (app + Neo4j) smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      NEO4J_PASSWORD: ci-password-123
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the image (runs the small pipeline inside the build)
+        run: docker compose build --progress plain 2>&1 | tee build.log
+      - name: Start Neo4j and the app, wait until both are healthy
+        run: docker compose up -d --wait --wait-timeout 900
+      - name: Smoke-test the API and dashboard
+        run: |
+          curl -sf localhost:8000/api/health > health.json
+          python3 -c "import json; g = json.load(open('health.json'))['components']['graph_store']; print('graph store:', g); assert g == 'Neo4j', g"
+          cust=$(curl -sf "localhost:8000/api/customers?limit=1" | python3 -c "import json, sys; print(json.load(sys.stdin)['customers'][0]['cust_id'])")
+          curl -sf "localhost:8000/api/customer/$cust" | python3 -c "import json, sys; d = json.load(sys.stdin); print('customer', '$cust', 'keys:', sorted(d))"
+          curl -sf localhost:8000/api/benchmark | python3 -c "import json, sys; d = json.load(sys.stdin); print('benchmark sections:', sorted(d))"
+          curl -sf localhost:8000/ | grep -q "NexusStitch 360" && echo "dashboard served"
+      - name: Report failure
+        if: failure()
+        run: |
+          docker compose ps -a || true
+          docker compose logs --no-color --tail 200 || true
+          { tail -n 25 build.log 2>/dev/null; docker compose logs --no-color --tail 25 2>/dev/null; } \
+            | sed 's/%/%25/g' | awk 'BEGIN{printf "::error title=docker tail::"} {printf "%s%%0A", $0} END{print ""}'
